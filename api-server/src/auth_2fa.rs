@@ -373,7 +373,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn persistent_store_survives_reopen_and_encrypts_secrets() {
         let path = std::env::temp_dir().join(format!("2fa-persist-{}.enc", std::process::id()));
         let key = [42u8; 32]; let _ = fs::remove_file(&path);
