@@ -2592,7 +2592,7 @@ pub async fn execute_batch_swaps(
 // ── #984: Two-Factor Authentication ────────────────────────────────────────
 
 pub(crate) static TWO_FACTOR_STORE: once_cell::sync::Lazy<crate::auth_2fa::TwoFactorStore> =
-    once_cell::sync::Lazy::new(crate::auth_2fa::TwoFactorStore::new);
+    once_cell::sync::Lazy::new(|| crate::auth_2fa::TwoFactorStore::persistent_from_env().unwrap_or_else(|error| panic!("2FA persistent storage initialization failed: {error}")));
 
 /// #984: Enable 2FA for a user
 /// Returns TOTP secret for QR code and backup codes for account recovery
