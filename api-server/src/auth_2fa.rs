@@ -170,22 +170,20 @@ impl TwoFactorStore {
         timestamp: i64,
     ) -> Result<Option<bool>, String> {
         let mut configs = self.configs.lock().map_err(|e| e.to_string())?;
-        let Some(config) = configs.get_mut(user_id) else {
-            return Ok(None);
+        let previous = {
+            let Some(config) = configs.get_mut(user_id) else { return Ok(None); };
+            let Some(totp) = config.totp.as_mut() else { return Ok(None); };
+            let Some(step) = matching_totp_step(&totp.secret, code, timestamp)? else { return Ok(Some(false)); };
+            if totp.last_totp_step.is_some_and(|last| step <= last) { return Ok(Some(false)); }
+            totp.last_totp_step = Some(step);
+            totp.verified = true;
+            config.last_verified = Some(timestamp);
+            config.clone()
         };
-        let Some(totp) = config.totp.as_mut() else {
-            return Ok(None);
-        };
-        let Some(step) = matching_totp_step(&totp.secret, code, timestamp)? else {
-            return Ok(Some(false));
-        };
-        if totp.last_totp_step.is_some_and(|last| step <= last) {
-            return Ok(Some(false));
+        if let Err(error) = self.persist(&configs) {
+            configs.insert(user_id.to_string(), previous);
+            return Err(error);
         }
-
-        let previous = config.clone();
-        totp.last_totp_step = Some(step); totp.verified = true; config.last_verified = Some(timestamp);
-        if let Err(error) = self.persist(&configs) { configs.insert(user_id.to_string(), previous); return Err(error); }
         Ok(Some(true))
     }
 }
@@ -285,14 +283,19 @@ pub fn mark_backup_code_used(
     code: &str,
 ) -> Result<bool, String> {
     let mut configs = store.configs.lock().map_err(|e| e.to_string())?;
-    if let Some(config) = configs.get_mut(user_id) {
+    let previous = if let Some(config) = configs.get_mut(user_id) {
         if let Some(index) = config.backup_codes.iter().position(|item| item.code == code && !item.used) {
-            let previous = config.clone(); config.backup_codes[index].used = true;
-            if let Err(error) = store.persist(&configs) { configs.insert(user_id.to_string(), previous); return Err(error); }
-            return Ok(true);
-        }
+            let previous = config.clone();
+            config.backup_codes[index].used = true;
+            Some(previous)
+        } else { None }
+    } else { None };
+    let Some(previous) = previous else { return Ok(false); };
+    if let Err(error) = store.persist(&configs) {
+        configs.insert(user_id.to_string(), previous);
+        return Err(error);
     }
-    Ok(false)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -382,6 +385,7 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    #[test]
     fn rejects_reuse_of_a_totp_step() {
         let store = TwoFactorStore::new();
         store
