@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use rand::Rng;
+use std::path::PathBuf;
+use std::fs;
+use std::io::Write;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
@@ -84,12 +89,47 @@ pub struct Verify2faResponse {
 #[derive(Clone, Debug, Default)]
 pub struct TwoFactorStore {
     configs: Arc<Mutex<HashMap<String, TwoFactorConfig>>>,
+    persistence: Option<Arc<PersistentStore>>,
+}
+
+#[derive(Debug)]
+struct PersistentStore { path: PathBuf, key: [u8; 32] }
+
+impl PersistentStore {
+    fn load(&self) -> Result<HashMap<String, TwoFactorConfig>, String> {
+        let encrypted = match fs::read(&self.path) { Ok(bytes) => bytes, Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()), Err(error) => return Err(format!("failed reading encrypted 2FA store: {error}")) };
+        if encrypted.len() < 12 { return Err("encrypted 2FA store is truncated".to_string()); }
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|e| e.to_string())?;
+        let plaintext = cipher.decrypt(Nonce::from_slice(&encrypted[..12]), &encrypted[12..]).map_err(|_| "failed decrypting 2FA store; check TWO_FACTOR_ENCRYPTION_KEY".to_string())?;
+        serde_json::from_slice(&plaintext).map_err(|e| format!("invalid decrypted 2FA store: {e}"))
+    }
+    fn save(&self, configs: &HashMap<String, TwoFactorConfig>) -> Result<(), String> {
+        let plaintext = serde_json::to_vec(configs).map_err(|e| e.to_string())?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|e| e.to_string())?;
+        let mut nonce_bytes = [0u8; 12]; rand::thread_rng().fill(&mut nonce_bytes);
+        let encrypted = cipher.encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref()).map_err(|e| format!("failed encrypting 2FA store: {e}"))?;
+        let mut output = nonce_bytes.to_vec(); output.extend(encrypted);
+        if let Some(parent) = self.path.parent() { fs::create_dir_all(parent).map_err(|e| format!("failed creating 2FA storage directory: {e}"))?; }
+        let temp_path = self.path.with_extension(format!("tmp-{}", hex::encode(nonce_bytes)));
+        let mut file = fs::File::create(&temp_path).map_err(|e| format!("failed writing encrypted 2FA store: {e}"))?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?; }
+        file.write_all(&output).and_then(|_| file.sync_all()).map_err(|e| format!("failed writing encrypted 2FA store: {e}"))?;
+        fs::rename(&temp_path, &self.path).map_err(|e| format!("failed replacing encrypted 2FA store: {e}"))?; Ok(())
+    }
 }
 
 impl TwoFactorStore {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Self { Self::default() }
+    pub fn persistent(path: PathBuf, key: [u8; 32]) -> Result<Self, String> {
+        let backend = Arc::new(PersistentStore { path, key }); let configs = backend.load()?;
+        Ok(Self { configs: Arc::new(Mutex::new(configs)), persistence: Some(backend) })
     }
+    pub fn persistent_from_env() -> Result<Self, String> {
+        let raw_key = std::env::var("TWO_FACTOR_ENCRYPTION_KEY").map_err(|_| "TWO_FACTOR_ENCRYPTION_KEY must be configured for persistent 2FA storage".to_string())?;
+        let key: [u8; 32] = hex::decode(raw_key).map_err(|_| "TWO_FACTOR_ENCRYPTION_KEY must be 64 hex characters".to_string())?.try_into().map_err(|_| "TWO_FACTOR_ENCRYPTION_KEY must decode to 32 bytes".to_string())?;
+        let path = std::env::var("TWO_FACTOR_STORE_PATH").unwrap_or_else(|_| "./data/2fa.enc".to_string()); Self::persistent(PathBuf::from(path), key)
+    }
+    fn persist(&self, configs: &HashMap<String, TwoFactorConfig>) -> Result<(), String> { if let Some(backend) = &self.persistence { backend.save(configs)?; } Ok(()) }
 
     /// Create a user's 2FA configuration without replacing an existing one.
     pub fn create_config(&self, config: TwoFactorConfig) -> Result<bool, String> {
@@ -97,8 +137,8 @@ impl TwoFactorStore {
         if store.contains_key(&config.user_id) {
             return Ok(false);
         }
-        store.insert(config.user_id.clone(), config);
-        Ok(true)
+        let user_id = config.user_id.clone(); store.insert(user_id.clone(), config);
+        if let Err(error) = self.persist(&store) { store.remove(&user_id); return Err(error); } Ok(true)
     }
 
     /// Retrieve user's 2FA configuration
@@ -110,7 +150,8 @@ impl TwoFactorStore {
     /// Remove user's 2FA configuration (#1107). Returns whether one existed.
     pub fn remove_config(&self, user_id: &str) -> Result<bool, String> {
         let mut store = self.configs.lock().map_err(|e| e.to_string())?;
-        Ok(store.remove(user_id).is_some())
+        let Some(config) = store.remove(user_id) else { return Ok(false); };
+        if let Err(error) = self.persist(&store) { store.insert(user_id.to_string(), config); return Err(error); } Ok(true)
     }
 
     /// Check if user has 2FA enabled
@@ -129,22 +170,20 @@ impl TwoFactorStore {
         timestamp: i64,
     ) -> Result<Option<bool>, String> {
         let mut configs = self.configs.lock().map_err(|e| e.to_string())?;
-        let Some(config) = configs.get_mut(user_id) else {
-            return Ok(None);
+        let previous = {
+            let Some(config) = configs.get_mut(user_id) else { return Ok(None); };
+            let Some(totp) = config.totp.as_mut() else { return Ok(None); };
+            let Some(step) = matching_totp_step(&totp.secret, code, timestamp)? else { return Ok(Some(false)); };
+            if totp.last_totp_step.is_some_and(|last| step <= last) { return Ok(Some(false)); }
+            totp.last_totp_step = Some(step);
+            totp.verified = true;
+            config.last_verified = Some(timestamp);
+            config.clone()
         };
-        let Some(totp) = config.totp.as_mut() else {
-            return Ok(None);
-        };
-        let Some(step) = matching_totp_step(&totp.secret, code, timestamp)? else {
-            return Ok(Some(false));
-        };
-        if totp.last_totp_step.is_some_and(|last| step <= last) {
-            return Ok(Some(false));
+        if let Err(error) = self.persist(&configs) {
+            configs.insert(user_id.to_string(), previous);
+            return Err(error);
         }
-
-        totp.last_totp_step = Some(step);
-        totp.verified = true;
-        config.last_verified = Some(timestamp);
         Ok(Some(true))
     }
 }
@@ -244,15 +283,19 @@ pub fn mark_backup_code_used(
     code: &str,
 ) -> Result<bool, String> {
     let mut configs = store.configs.lock().map_err(|e| e.to_string())?;
-    if let Some(config) = configs.get_mut(user_id) {
-        for backup_code in &mut config.backup_codes {
-            if backup_code.code == code && !backup_code.used {
-                backup_code.used = true;
-                return Ok(true);
-            }
-        }
+    let previous = if let Some(config) = configs.get_mut(user_id) {
+        if let Some(index) = config.backup_codes.iter().position(|item| item.code == code && !item.used) {
+            let previous = config.clone();
+            config.backup_codes[index].used = true;
+            Some(previous)
+        } else { None }
+    } else { None };
+    let Some(previous) = previous else { return Ok(false); };
+    if let Err(error) = store.persist(&configs) {
+        configs.insert(user_id.to_string(), previous);
+        return Err(error);
     }
-    Ok(false)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -327,6 +370,18 @@ mod tests {
             None
         );
         assert!(matching_totp_step("not-base32!", "287082", 59).is_err());
+    }
+
+    #[test]
+    fn persistent_store_survives_reopen_and_encrypts_secrets() {
+        let path = std::env::temp_dir().join(format!("2fa-persist-{}.enc", std::process::id()));
+        let key = [42u8; 32]; let _ = fs::remove_file(&path);
+        let store = TwoFactorStore::persistent(path.clone(), key).unwrap();
+        store.create_config(config("restart-user", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")).unwrap(); drop(store);
+        let reopened = TwoFactorStore::persistent(path.clone(), key).unwrap();
+        assert_eq!(reopened.get_config("restart-user").unwrap().unwrap().totp.unwrap().secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        let disk = fs::read(&path).unwrap(); assert!(!disk.windows(b"GEZDGNBVGY3TQOJQ".len()).any(|w| w == b"GEZDGNBVGY3TQOJQ"));
+        let _ = fs::remove_file(path);
     }
 
     #[test]
