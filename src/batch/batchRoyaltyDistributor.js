@@ -28,7 +28,7 @@ function validateRoyaltyConfig(config, index) {
     throw new RangeError(`Swap at index ${index}: max ${MAX_BENEFICIARIES} beneficiaries.`);
 
   const totalShare = config.beneficiaries.reduce((s, b) => s + (b.shareBps ?? 0), 0);
-  if (Math.abs(totalShare - BPS_DENOM) > 1)
+  if (totalShare !== BPS_DENOM)
     throw new RangeError(`Swap at index ${index}: beneficiary shares must sum to ${BPS_DENOM} (got ${totalShare}).`);
 }
 

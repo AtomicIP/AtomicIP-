@@ -29,7 +29,7 @@ function validateRoyaltyConfig(config) {
     throw new RangeError(`Maximum ${MAX_BENEFICIARIES} beneficiaries per asset.`);
 
   const totalShare = config.beneficiaries.reduce((s, b) => s + (b.shareBps ?? 0), 0);
-  if (Math.abs(totalShare - BPS_DENOM) > 1)
+  if (totalShare !== BPS_DENOM)
     throw new RangeError(`Beneficiary shares must sum to ${BPS_DENOM} bps (got ${totalShare}).`);
 }
 

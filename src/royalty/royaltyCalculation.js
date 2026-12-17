@@ -20,7 +20,7 @@
  *   amount_i = floor(totalRoyalty × shareBps_i / BPS_DENOM)
  *
  * Dust (rounding residual):
- *   dust = totalRoyalty − Σ amount_i   [always 0 or 1 due to floor]
+ *   dust = totalRoyalty − Σ amount_i   [0 to n−1 units, one per floor()]
  *   Assigned entirely to the first beneficiary so total distributed == totalRoyalty.
  *
  * Seller proceeds:
@@ -57,6 +57,12 @@ function computeRoyaltyPayouts(salePrice, rateBps, beneficiaries) {
     throw new RangeError(`rateBps must be between 0 and ${MAX_ROYALTY_RATE_BPS}.`);
   if (!Array.isArray(beneficiaries) || beneficiaries.length === 0)
     throw new TypeError("beneficiaries must be a non-empty array.");
+
+  // Shares must sum to exactly BPS_DENOM. A tolerance here would let the
+  // dust-to-first rule below overpay the pool (issue #1438).
+  const totalShare = beneficiaries.reduce((s, b) => s + (b?.shareBps ?? 0), 0);
+  if (totalShare !== BPS_DENOM)
+    throw new RangeError(`Beneficiary shares must sum to exactly ${BPS_DENOM} bps (got ${totalShare}).`);
 
   // ── Core arithmetic ───────────────────────────────────────────────────────
   const totalRoyalty = salePrice === 0 ? 0 : Math.floor((salePrice * rateBps) / BPS_DENOM);
