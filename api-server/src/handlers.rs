@@ -2141,8 +2141,14 @@ pub async fn delete_ip_saved_search(
     crate::auth::AuthExtension(claims): crate::auth::AuthExtension,
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
-    if crate::ip_search::delete_saved_search(&claims.sub, id) {
-        return StatusCode::NO_CONTENT.into_response();
+    match crate::ip_search::delete_saved_search(&claims.sub, id) {
+        Ok(true) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            // #1417: the deletion was rolled back. Keep the storage detail out of the response.
+            tracing::error!(error = %error, "ip search: failed to persist saved search deletion");
+            return ip_search_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist saved search deletion");
+        }
     }
     match crate::ip_search::saved_search_owner(id) {
         Some(_) => ip_search_error(StatusCode::FORBIDDEN, "saved search belongs to another owner"),

@@ -429,6 +429,15 @@ async fn main() {
     // Keep the provider alive until shutdown so spans are flushed on exit.
     let tracer_provider = otel::init_tracer();
 
+    // #1417: load the marketplace search index from its snapshot before anything is served.
+    if let Ok(path) = std::env::var(ip_search::STORE_PATH_ENV) {
+        if !path.is_empty() {
+            ip_search::init_persistence(path.into()).unwrap_or_else(|error| {
+                panic!("IP search persistence initialization failed: {error}")
+            });
+        }
+    }
+
     metrics::init();
     // #1064/#1065: periodic lifecycle anomaly detection + alert escalation.
     commitment_monitoring::spawn_background_evaluator();
