@@ -2,7 +2,7 @@ const {
   REFUND_STATUSES,
   createRefundRecord,
   updateRefundStatus,
-  summarizeRefunds,
+  summarizeRefunds
 } = require('../refunds/refundTracker');
 const { cancelBatchSwaps } = require('../batch/batchCanceller');
 
@@ -11,7 +11,7 @@ describe('refund tracking', () => {
     const result = cancelBatchSwaps(
       [{ swapId: 'swap-1', state: 'PENDING', amount: 100 }],
       [null],
-      { now: 1_700_000_000_000 },
+      { now: 1_700_000_000_000 }
     );
 
     expect(result.refunds[0].status).toBe(REFUND_STATUSES.PENDING);
@@ -23,25 +23,90 @@ describe('refund tracking', () => {
       swapId: 'swap-2',
       amount: 250,
       policy: 'FULL',
-      now: 1_700_000_000_000,
+      now: 1_700_000_000_000
     });
-    const processing = updateRefundStatus(refund, REFUND_STATUSES.PROCESSING, { now: 1_700_000_001_000 });
-    const completed = updateRefundStatus(processing, REFUND_STATUSES.COMPLETED, {
-      now: 1_700_000_002_000,
-      transactionId: 'tx-1',
+    const processing = updateRefundStatus(refund, REFUND_STATUSES.PROCESSING, {
+      now: 1_700_000_001_000
     });
+    const completed = updateRefundStatus(
+      processing,
+      REFUND_STATUSES.COMPLETED,
+      {
+        now: 1_700_000_002_000,
+        transactionId: 'tx-1'
+      }
+    );
 
     expect(completed.transactionId).toBe('tx-1');
     expect(completed.completedAt).toBeDefined();
   });
 
+  test('generates distinct refund IDs for calls in the same millisecond', () => {
+    const args = {
+      swapId: 'swap-4',
+      amount: 10,
+      policy: 'FULL',
+      now: 1_700_000_000_000
+    };
+    const first = createRefundRecord(args);
+    const second = createRefundRecord(args);
+
+    expect(first.refundId).not.toBe(second.refundId);
+  });
+
+  test('rejects a second open or paid refund for the same swap', () => {
+    const args = { swapId: 'swap-5', amount: 10, policy: 'FULL' };
+    const pending = createRefundRecord(args);
+    const processing = updateRefundStatus(pending, REFUND_STATUSES.PROCESSING);
+    const completed = updateRefundStatus(
+      processing,
+      REFUND_STATUSES.COMPLETED,
+      { transactionId: 'tx-9' }
+    );
+
+    expect(() =>
+      createRefundRecord({ ...args, existingRefunds: [pending] })
+    ).toThrow(/already has a PENDING/);
+    expect(() =>
+      createRefundRecord({ ...args, existingRefunds: [processing] })
+    ).toThrow(/PROCESSING/);
+    expect(() =>
+      createRefundRecord({ ...args, existingRefunds: [completed] })
+    ).toThrow(/COMPLETED/);
+  });
+
+  test('allows a new refund when prior refunds failed or belong to another swap', () => {
+    const args = { swapId: 'swap-6', amount: 10, policy: 'FULL' };
+    const failed = updateRefundStatus(
+      createRefundRecord(args),
+      REFUND_STATUSES.FAILED,
+      { reason: 'network' }
+    );
+    const otherSwap = createRefundRecord({
+      swapId: 'swap-7',
+      amount: 10,
+      policy: 'FULL'
+    });
+
+    expect(
+      createRefundRecord({ ...args, existingRefunds: [failed, otherSwap] })
+        .swapId
+    ).toBe('swap-6');
+  });
+
   test('requires a reason for failed refunds and summarizes amounts', () => {
-    const refund = createRefundRecord({ swapId: 'swap-3', amount: 50, policy: 'PARTIAL' });
-    expect(() => updateRefundStatus(refund, REFUND_STATUSES.FAILED)).toThrow(/reason/i);
+    const refund = createRefundRecord({
+      swapId: 'swap-3',
+      amount: 50,
+      policy: 'PARTIAL'
+    });
+    expect(() => updateRefundStatus(refund, REFUND_STATUSES.FAILED)).toThrow(
+      /reason/i
+    );
     expect(summarizeRefunds([refund])).toEqual({
       count: 1,
       totalAmount: 50,
-      byStatus: { PENDING: 1, PROCESSING: 0, COMPLETED: 0, FAILED: 0 },
+      byStatus: { PENDING: 1, PROCESSING: 0, COMPLETED: 0, FAILED: 0 }
     });
   });
 });
