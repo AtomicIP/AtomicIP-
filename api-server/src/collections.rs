@@ -15,21 +15,20 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::request_signing::VerifiedPublicKey;
 use crate::schemas::{ErrorResponse, IpRecord};
+use crate::storage::{self, DurableStore, StoreError};
 
 pub const MAX_NAME_LENGTH: usize = 100;
 pub const MAX_IPS_PER_COLLECTION: usize = 500;
 
 type Store = BTreeMap<String, StoredCollection>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredCollection {
     id: String,
     owner: String,
@@ -83,6 +82,13 @@ pub enum CollectionError {
     Invalid(String),
     NotFound,
     Forbidden,
+    Unavailable(String),
+}
+
+impl From<StoreError> for CollectionError {
+    fn from(err: StoreError) -> Self {
+        CollectionError::Unavailable(err.to_string())
+    }
 }
 
 impl From<CollectionError> for (StatusCode, Json<ErrorResponse>) {
@@ -94,16 +100,86 @@ impl From<CollectionError> for (StatusCode, Json<ErrorResponse>) {
                 StatusCode::FORBIDDEN,
                 "only the collection owner can change this collection".to_string(),
             ),
+            CollectionError::Unavailable(reason) => {
+                tracing::error!(%reason, "collection storage unavailable");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "collection storage is temporarily unavailable".to_string(),
+                )
+            }
         };
         (status, Json(ErrorResponse { error: message }))
     }
 }
 
-static COLLECTIONS: Lazy<Mutex<Store>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
+// ── Persistence ───────────────────────────────────────────────────────────────
+//
+// Each collection, including its shares, is one record in the durable store
+// (#1416). The operations below work on a `Store` holding the records they need.
 
-fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, CollectionError>) -> Result<T, CollectionError> {
-    let mut guard = COLLECTIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut guard)
+/// Storage namespace of collections, keyed by collection id.
+const COLLECTIONS: &str = "collections";
+
+fn encode(collection: &StoredCollection) -> Result<String, CollectionError> {
+    serde_json::to_string(collection)
+        .map_err(|e| CollectionError::Unavailable(format!("failed encoding collection: {e}")))
+}
+
+fn decode(raw: &str) -> Result<StoredCollection, CollectionError> {
+    serde_json::from_str(raw)
+        .map_err(|e| CollectionError::Unavailable(format!("invalid stored collection: {e}")))
+}
+
+fn load(db: &DurableStore, id: &str) -> Result<Store, CollectionError> {
+    let mut store = Store::new();
+    if let Some(raw) = db.get(COLLECTIONS, id)? {
+        store.insert(id.to_string(), decode(&raw)?);
+    }
+    Ok(store)
+}
+
+fn load_all(db: &DurableStore) -> Result<Store, CollectionError> {
+    db.all(COLLECTIONS)?
+        .into_iter()
+        .map(|(id, raw)| Ok((id, decode(&raw)?)))
+        .collect()
+}
+
+/// Atomically apply `change` to one collection and save the outcome. Nothing is
+/// saved if it fails.
+fn modify<T>(
+    db: &DurableStore,
+    id: &str,
+    change: impl Fn(&mut Store) -> Result<T, CollectionError>,
+) -> Result<T, CollectionError> {
+    db.update(COLLECTIONS, id, |raw| {
+        let mut store = Store::new();
+        if let Some(raw) = raw {
+            store.insert(id.to_string(), decode(raw)?);
+        }
+        let out = change(&mut store)?;
+        let next = store.get(id).map(encode).transpose()?;
+        Ok((next, out))
+    })
+}
+
+fn create_in(
+    db: &DurableStore,
+    owner: &str,
+    name: &str,
+    ip_ids: &[u64],
+    lookup: &dyn Fn(u64) -> Option<String>,
+) -> Result<Collection, CollectionError> {
+    let mut store = Store::new();
+    let created = create(&mut store, owner, name, ip_ids, now_secs(), lookup)?;
+    for (id, stored) in &store {
+        db.put(COLLECTIONS, id, encode(stored)?)?;
+    }
+    Ok(created)
+}
+
+fn database() -> Result<&'static DurableStore, CollectionError> {
+    Ok(storage::global()?)
 }
 
 fn validate_name(name: &str) -> Result<String, CollectionError> {
@@ -366,7 +442,7 @@ pub async fn create_collection(
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
     let lookup = indexed_owner_lookup();
-    with_store(|store| create(store, &who, &body.name, &body.ip_ids, now_secs(), &lookup))
+    create_in(database()?, &who, &body.name, &body.ip_ids, &lookup)
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -375,8 +451,8 @@ pub async fn list_collections(
     identity: Option<Extension<VerifiedPublicKey>>,
 ) -> Result<Json<Vec<Collection>>, HttpError> {
     let who = requester(identity)?;
-    let collections = with_store(|store| Ok(list_for(store, &who))).map_err(HttpError::from)?;
-    Ok(Json(collections))
+    let store = database().and_then(load_all)?;
+    Ok(Json(list_for(&store, &who)))
 }
 
 pub async fn get_collection(
@@ -384,7 +460,8 @@ pub async fn get_collection(
     Path(id): Path<String>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| get(store, &id, &who))
+    let store = database().and_then(|db| load(db, &id))?;
+    get(&store, &id, &who)
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -394,7 +471,7 @@ pub async fn delete_collection(
     Path(id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| delete(store, &id, &who)).map_err(HttpError::from)?;
+    modify(database()?, &id, |store| delete(store, &id, &who))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -405,7 +482,7 @@ pub async fn add_collection_ips(
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
     let lookup = indexed_owner_lookup();
-    with_store(|store| add_ips(store, &id, &who, &body.ip_ids, &lookup))
+    modify(database()?, &id, |store| add_ips(store, &id, &who, &body.ip_ids, &lookup))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -415,7 +492,7 @@ pub async fn remove_collection_ip(
     Path((id, ip_id)): Path<(String, u64)>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| remove_ip(store, &id, &who, ip_id))
+    modify(database()?, &id, |store| remove_ip(store, &id, &who, ip_id))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -426,7 +503,7 @@ pub async fn share_collection(
     Json(body): Json<ShareRequest>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| share(store, &id, &who, &body.user))
+    modify(database()?, &id, |store| share(store, &id, &who, &body.user))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -436,7 +513,7 @@ pub async fn unshare_collection(
     Path((id, user)): Path<(String, String)>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| unshare(store, &id, &who, &user))
+    modify(database()?, &id, |store| unshare(store, &id, &who, &user))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -447,8 +524,8 @@ pub async fn collection_summary(
 ) -> Result<Json<CollectionSummary>, HttpError> {
     let who = requester(identity)?;
     let index = crate::handlers::indexed_records();
-    let result = with_store(|store| summary(store, &id, &who, &index, &crate::commitments::get_tags))
-        .map_err(HttpError::from)?;
+    let store = database().and_then(|db| load(db, &id))?;
+    let result = summary(&store, &id, &who, &index, &crate::commitments::get_tags)?;
     Ok(Json(result))
 }
 
@@ -756,5 +833,46 @@ mod tests {
             add_ips(&mut store, &created.id, &key(1), &[99], &empty_lookup),
             Err(CollectionError::Invalid(_))
         ));
+    }
+
+    // ── Persistence (#1416) ─────────────────────────────────────────────────
+
+    #[test]
+    fn collections_and_shares_survive_a_restart() {
+        let dir = storage::test_dir();
+
+        let before = DurableStore::files(&dir);
+        let kept = create_in(&before, &key(1), "Patents", &[1, 2], &owner_lookup(1)).unwrap();
+        let dropped = create_in(&before, &key(1), "Old", &[], &owner_lookup(1)).unwrap();
+        modify(&before, &kept.id, |s| share(s, &kept.id, &key(1), &key(2))).unwrap();
+        modify(&before, &dropped.id, |s| delete(s, &dropped.id, &key(1))).unwrap();
+        drop(before);
+
+        let after = DurableStore::files(&dir);
+        let restored = get(&load(&after, &kept.id).unwrap(), &kept.id, &key(1)).unwrap();
+        assert_eq!(restored.name, "Patents");
+        assert_eq!(restored.ip_ids, vec![1, 2]);
+        assert_eq!(restored.created_at, kept.created_at);
+        assert_eq!(restored.shared_with, vec![key(2)]);
+        let shared = list_for(&load_all(&after).unwrap(), &key(2));
+        assert_eq!(shared, vec![restored]);
+        assert!(load(&after, &dropped.id).unwrap().is_empty(), "deletion must persist");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_change_is_not_saved() {
+        let dir = storage::test_dir();
+        let db = DurableStore::files(&dir);
+        let created = create_in(&db, &key(1), "Patents", &[1], &owner_lookup(1)).unwrap();
+
+        assert_eq!(
+            modify(&db, &created.id, |s| delete(s, &created.id, &key(2))),
+            Err(CollectionError::NotFound)
+        );
+        assert!(!load(&db, &created.id).unwrap().is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
