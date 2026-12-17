@@ -40,6 +40,64 @@ describe('BatchStatusTracker', () => {
     expect(tracker.getStatus('batch-3').operations[0].state).toBe('QUEUED');
   });
 
+  test('rejects transitions out of a terminal state', () => {
+    const tracker = new BatchStatusTracker();
+    tracker.create('batch-t', ['op-1', 'op-2']);
+    tracker.update('batch-t', 'op-1', 'COMPLETED');
+
+    expect(() => tracker.update('batch-t', 'op-1', 'QUEUED')).toThrow(
+      /Invalid transition/
+    );
+    expect(() => tracker.update('batch-t', 'op-1', 'RUNNING')).toThrow(
+      /Invalid transition/
+    );
+    expect(() => tracker.update('batch-t', 'op-1', 'FAILED')).toThrow(
+      /Invalid transition/
+    );
+    expect(tracker.getStatus('batch-t')).toMatchObject({
+      state: 'QUEUED',
+      completed: 1
+    });
+  });
+
+  test('rejects same-state updates', () => {
+    const tracker = new BatchStatusTracker();
+    tracker.create('batch-s', ['op-1']);
+    tracker.update('batch-s', 'op-1', 'RUNNING');
+
+    expect(() => tracker.update('batch-s', 'op-1', 'RUNNING')).toThrow(
+      /Invalid transition/
+    );
+  });
+
+  test('ignores details fields that are not on the allowlist', () => {
+    const tracker = new BatchStatusTracker();
+    tracker.create('batch-d', ['op-1', 'op-2']);
+    tracker.update('batch-d', 'op-1', 'RUNNING');
+
+    const status = tracker.update('batch-d', 'op-1', 'COMPLETED', {
+      id: 'hijacked',
+      state: 'QUEUED',
+      durationMs: 7
+    });
+    expect(status.operations[0]).toMatchObject({
+      id: 'op-1',
+      state: 'COMPLETED',
+      durationMs: 7
+    });
+    expect(status.completed).toBe(1);
+  });
+
+  test('rejects non-object details', () => {
+    const tracker = new BatchStatusTracker();
+    tracker.create('batch-n', ['op-1']);
+
+    expect(() => tracker.update('batch-n', 'op-1', 'RUNNING', 'oops')).toThrow(
+      TypeError
+    );
+    expect(tracker.getStatus('batch-n').operations[0].state).toBe('QUEUED');
+  });
+
   test('evicts the oldest terminal batch once the retention limit is reached', () => {
     const tracker = new BatchStatusTracker({ maxBatches: 2 });
     tracker.create('batch-a', ['op-1']);

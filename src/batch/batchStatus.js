@@ -13,6 +13,24 @@ const STATES = Object.freeze([
   'CANCELLED'
 ]);
 
+// Operation lifecycle. Terminal states cannot be left, and same-state updates are rejected.
+const OPERATION_TRANSITIONS = Object.freeze({
+  QUEUED: Object.freeze(['RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED']),
+  RUNNING: Object.freeze(['COMPLETED', 'FAILED', 'CANCELLED']),
+  COMPLETED: Object.freeze([]),
+  FAILED: Object.freeze([]),
+  CANCELLED: Object.freeze([])
+});
+
+// Only these caller-supplied fields are copied onto an operation. Anything else,
+// including `state` and `id`, is ignored.
+const OPERATION_DETAIL_FIELDS = Object.freeze([
+  'durationMs',
+  'error',
+  'startedAt',
+  'finishedAt'
+]);
+
 const TERMINAL_BATCH_STATES = Object.freeze([
   'COMPLETED',
   'FAILED',
@@ -86,8 +104,21 @@ class BatchStatusTracker {
       );
     }
 
+    if (!OPERATION_TRANSITIONS[operation.state].includes(state)) {
+      throw new Error(
+        `Invalid transition for operation ${operationId}: ${operation.state} -> ${state}.`
+      );
+    }
+    if (details === null || typeof details !== 'object') {
+      throw new TypeError('details must be an object.');
+    }
+
+    for (const field of OPERATION_DETAIL_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(details, field)) {
+        operation[field] = details[field];
+      }
+    }
     operation.state = state;
-    Object.assign(operation, details);
     batch.state = state === 'RUNNING' ? 'RUNNING' : batch.state;
     batch.completed = batch.operations.filter(
       (item) => item.state === 'COMPLETED'
