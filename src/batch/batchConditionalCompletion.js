@@ -162,13 +162,13 @@ function processBatchConditionalCompletion(swaps, ctx = {}) {
   if (swaps.length > MAX_BATCH_SIZE)
     throw new RangeError(`Batch size ${swaps.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);
 
-  swaps.forEach(validateSwapEntry);
-
   const results = [];
   const errors  = [];
 
-  for (const swap of swaps) {
+  for (let i = 0; i < swaps.length; i++) {
+    const swap = swaps[i];
     try {
+      validateSwapEntry(swap, i);
       const { eligible, conditionResults } = evaluateSwapConditions(swap, ctx);
       results.push({
         swapId:           swap.swapId,
@@ -178,7 +178,7 @@ function processBatchConditionalCompletion(swaps, ctx = {}) {
         completedAt:      eligible ? (ctx.nowMs ?? Date.now()) : null,
       });
     } catch (err) {
-      errors.push({ swapId: swap.swapId, error: err.message });
+      errors.push({ index: i, swapId: swap?.swapId ?? null, error: err.message });
     }
   }
 

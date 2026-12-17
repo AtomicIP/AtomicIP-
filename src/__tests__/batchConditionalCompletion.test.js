@@ -39,35 +39,50 @@ describe("processBatchConditionalCompletion — input validation", () => {
     expect(() => processBatchConditionalCompletion(big)).toThrow(RangeError);
   });
 
-  test("throws TypeError when an entry is not an object", () => {
-    expect(() => processBatchConditionalCompletion(["invalid"])).toThrow(TypeError);
+  test("records an error when an entry is not an object", () => {
+    const result = processBatchConditionalCompletion(["invalid"]);
+    expect(result.completed).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0]).toMatchObject({ index: 0, swapId: null });
+    expect(result.errors[0].error).toMatch(/must be an object/);
   });
 
-  test("throws TypeError when swapId is missing or empty", () => {
-    expect(() =>
-      processBatchConditionalCompletion([{ price: 100, conditions: [] }])
-    ).toThrow(TypeError);
-    expect(() =>
-      processBatchConditionalCompletion([{ swapId: "", price: 100, conditions: [] }])
-    ).toThrow(TypeError);
+  test("records an error when swapId is missing or empty", () => {
+    const missing = processBatchConditionalCompletion([{ price: 100, conditions: [] }]);
+    expect(missing.failed).toBe(1);
+    expect(missing.errors[0].error).toMatch(/swapId is required/);
+
+    const empty = processBatchConditionalCompletion([{ swapId: "", price: 100, conditions: [] }]);
+    expect(empty.failed).toBe(1);
   });
 
-  test("throws RangeError when price is non-positive or non-number", () => {
-    expect(() =>
-      processBatchConditionalCompletion([validSwap("s1", 0)])
-    ).toThrow(RangeError);
-    expect(() =>
-      processBatchConditionalCompletion([validSwap("s1", -10)])
-    ).toThrow(RangeError);
-    expect(() =>
-      processBatchConditionalCompletion([{ swapId: "s1", price: "100", conditions: [] }])
-    ).toThrow(RangeError);
+  test("records a RangeError when price is non-positive or non-number", () => {
+    for (const bad of [validSwap("s1", 0), validSwap("s1", -10), { swapId: "s1", price: "100", conditions: [] }]) {
+      const result = processBatchConditionalCompletion([bad]);
+      expect(result.completed).toBe(0);
+      expect(result.failed).toBe(1);
+      expect(result.errors[0].error).toMatch(/price must be a positive number/);
+    }
   });
 
-  test("throws TypeError when conditions is not an array", () => {
-    expect(() =>
-      processBatchConditionalCompletion([{ swapId: "s1", price: 100, conditions: null }])
-    ).toThrow(TypeError);
+  test("records an error when conditions is not an array", () => {
+    const result = processBatchConditionalCompletion([{ swapId: "s1", price: 100, conditions: null }]);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0].error).toMatch(/conditions must be an array/);
+  });
+
+  test("one malformed entry does not abort the batch; valid entries still complete", () => {
+    const swaps = [
+      validSwap("ok1", 50, [PRICE_CONDITION]),
+      { swapId: "bad", price: "oops", conditions: [PRICE_CONDITION] },
+      validSwap("ok2", 60, [PRICE_CONDITION]),
+    ];
+    const result = processBatchConditionalCompletion(swaps, { nowMs: NOW });
+    expect(result.batchSize).toBe(3);
+    expect(result.completed).toBe(2);
+    expect(result.failed).toBe(1);
+    expect(result.results.map((r) => r.swapId)).toEqual(["ok1", "ok2"]);
+    expect(result.errors[0]).toMatchObject({ index: 1, swapId: "bad" });
   });
 });
 
