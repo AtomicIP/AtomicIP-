@@ -183,8 +183,11 @@ describe("issuePolicy", () => {
 });
 
 describe("fileClaim", () => {
-  const policy = issuePolicy({
-    swapId: "swap-2", policyType: POLICY_TYPES.STANDARD, swapValue: 10_000, buyerId: "b1",
+  let policy;
+  beforeEach(() => {
+    policy = issuePolicy({
+      swapId: "swap-2", policyType: POLICY_TYPES.STANDARD, swapValue: 10_000, buyerId: "b1",
+    });
   });
 
   test("rejects claim for uncovered event", () => {
@@ -213,6 +216,78 @@ describe("fileClaim", () => {
     const cancelled = { ...policy, status: "CANCELLED" };
     const result = fileClaim(cancelled, { event: COVERAGE_EVENTS.NON_DELIVERY, claimedAmount: 100, evidence: "proof" });
     expect(result.status).toBe(CLAIM_STATUSES.REJECTED);
+  });
+
+  describe("aggregate coverage limit (#1421)", () => {
+    const claim = (claimedAmount, evidence = "proof") => ({
+      event: COVERAGE_EVENTS.NON_DELIVERY, claimedAmount, evidence,
+    });
+
+    test("two claims that together exceed coverage pay only the remainder", () => {
+      const first = fileClaim(policy, claim(9_000));
+      expect(first.status).toBe(CLAIM_STATUSES.APPROVED);
+      expect(first.coverageApplied).toBe(9_000);
+
+      const second = fileClaim(policy, claim(5_000));
+      expect(second.status).toBe(CLAIM_STATUSES.APPROVED);
+      expect(second.coverageApplied).toBeCloseTo(1_000, 2);
+      expect(second.payout).toBeCloseTo(1_000 * (1 - DEDUCTIBLE_RATIO), 2);
+      expect(second.remainingCoverage).toBe(0);
+    });
+
+    test("tracks coverageUsed, paidTotal and the approved claims on the policy", () => {
+      fileClaim(policy, claim(9_000));
+      fileClaim(policy, claim(5_000));
+
+      expect(policy.coverageUsed).toBe(policy.coverageAmount);
+      expect(policy.paidTotal).toBeCloseTo(9_000 * (1 - DEDUCTIBLE_RATIO) + 1_000 * (1 - DEDUCTIBLE_RATIO), 2);
+      expect(policy.claims).toHaveLength(2);
+      expect(policy.claims.map((c) => c.coverageApplied)).toEqual([9_000, 1_000]);
+    });
+
+    test("marks the policy EXHAUSTED once the cap is reached", () => {
+      fileClaim(policy, claim(policy.coverageAmount));
+      expect(policy.status).toBe("EXHAUSTED");
+    });
+
+    test("rejects further claims on an exhausted policy", () => {
+      fileClaim(policy, claim(policy.coverageAmount));
+      const result = fileClaim(policy, claim(100));
+      expect(result.status).toBe(CLAIM_STATUSES.REJECTED);
+      expect(result.reason).toMatch(/exhausted/i);
+      expect(result.payout).toBe(0);
+      expect(policy.claims).toHaveLength(1);
+    });
+
+    test("repeated filings of the same claim never pay out more than the coverage amount", () => {
+      let totalCovered = 0;
+      for (let i = 0; i < 10; i++) {
+        const result = fileClaim(policy, claim(policy.coverageAmount));
+        if (result.status === CLAIM_STATUSES.APPROVED) totalCovered += result.coverageApplied;
+      }
+      expect(totalCovered).toBe(policy.coverageAmount);
+      expect(policy.coverageUsed).toBeLessThanOrEqual(policy.coverageAmount);
+      expect(policy.paidTotal).toBeLessThanOrEqual(policy.coverageAmount);
+    });
+
+    test("pending and rejected claims do not consume coverage or get recorded", () => {
+      fileClaim(policy, claim(3_000, ""));
+      fileClaim(policy, { event: COVERAGE_EVENTS.FRAUD, claimedAmount: 3_000, evidence: "proof" });
+
+      expect(policy.coverageUsed).toBe(0);
+      expect(policy.claims).toEqual([]);
+      expect(policy.status).toBe("ACTIVE");
+
+      const full = fileClaim(policy, claim(policy.coverageAmount));
+      expect(full.coverageApplied).toBe(policy.coverageAmount);
+    });
+
+    test("a policy without tracking fields (legacy object) is treated as having no coverage used", () => {
+      const legacy = { ...policy, coverageUsed: undefined, paidTotal: undefined, claims: undefined };
+      const result = fileClaim(legacy, claim(4_000));
+      expect(result.status).toBe(CLAIM_STATUSES.APPROVED);
+      expect(legacy.claims).toHaveLength(1);
+    });
   });
 });
 
@@ -328,6 +403,20 @@ describe("evaluateDisputePayout", () => {
       expect(outcome.triggered).toBe(false);
       expect(outcome.reason).toMatch(/missing verifiable arbitration ruling reference/i);
       expect(outcome.claim).toBeUndefined();
+      expect(policy.claims).toEqual([]);
+    });
+
+    test("a second resolved dispute on the same policy cannot exceed the coverage limit", () => {
+      const policy = buildPolicy();
+      const first = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "evt-a", swapId: policy.swapId }));
+      const second = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "evt-b", swapId: policy.swapId }));
+
+      expect(first.claim.status).toBe(CLAIM_STATUSES.APPROVED);
+      expect(policy.status).toBe("EXHAUSTED");
+      expect(second.triggered).toBe(false);
+      expect(second.reason).toMatch(/not active/i);
+      expect(policy.coverageUsed).toBe(policy.coverageAmount);
+      expect(policy.claims).toHaveLength(1);
     });
 
     test("rejects a ruling reference with a blank eventId", () => {

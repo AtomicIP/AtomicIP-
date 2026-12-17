@@ -190,6 +190,9 @@ function issuePolicy(req) {
     coveredEvents: [...POLICY_COVERAGE[policyType]],
     issuedAt:      new Date().toISOString(),
     status:        "ACTIVE",
+    coverageUsed:  0,
+    paidTotal:     0,
+    claims:        [],
   };
 
   issuedPoliciesBySwapId.set(swapId, policy);
@@ -199,11 +202,21 @@ function issuePolicy(req) {
 /**
  * File an insurance claim against a policy.
  *
+ * Approved claims are recorded on the policy and count against its aggregate
+ * coverage limit: `policy.coverageUsed` is the sum of capped covered amounts,
+ * `policy.paidTotal` the sum of payouts, and `policy.claims` the approved
+ * claims. Each approval is capped at the remaining coverage, and the policy
+ * moves to `EXHAUSTED` once `coverageUsed` reaches `coverageAmount`.
+ * The policy object is mutated in place.
+ *
  * @param {object} policy
  * @param {{ event, claimedAmount, evidence? }} claim
- * @returns {{ status, payout, reason, ... }}
+ * @returns {{ status, payout, reason, remainingCoverage?, ... }}
  */
 function fileClaim(policy, claim) {
+  if (policy?.status === "EXHAUSTED")
+    return { status: CLAIM_STATUSES.REJECTED, reason: "Policy coverage is exhausted.", payout: 0 };
+
   if (!policy || policy.status !== "ACTIVE")
     return { status: CLAIM_STATUSES.REJECTED, reason: "Policy is not active.", payout: 0 };
 
@@ -223,17 +236,34 @@ function fileClaim(policy, claim) {
   if (!evidence.trim())
     return { status: CLAIM_STATUSES.PENDING, reason: "Evidence required before approval.", payout: 0 };
 
-  const capped     = Math.min(claimedAmount, policy.coverageAmount);
+  const coverageUsed = policy.coverageUsed ?? 0;
+  const remaining    = +(policy.coverageAmount - coverageUsed).toFixed(2);
+
+  if (remaining <= 0) {
+    policy.status = "EXHAUSTED";
+    return { status: CLAIM_STATUSES.REJECTED, reason: "Policy coverage is exhausted.", payout: 0 };
+  }
+
+  const capped     = Math.min(claimedAmount, remaining);
   const deductible = +(capped * DEDUCTIBLE_RATIO).toFixed(2);
   const payout     = +(capped - deductible).toFixed(2);
 
+  policy.coverageUsed = +(coverageUsed + capped).toFixed(2);
+  policy.paidTotal    = +((policy.paidTotal ?? 0) + payout).toFixed(2);
+  if (!policy.claims) policy.claims = [];
+  policy.claims.push({ event, claimedAmount, coverageApplied: capped, deductible, payout, status: CLAIM_STATUSES.APPROVED });
+
+  if (policy.coverageUsed >= policy.coverageAmount)
+    policy.status = "EXHAUSTED";
+
   return {
-    status:          CLAIM_STATUSES.APPROVED,
+    status:            CLAIM_STATUSES.APPROVED,
     payout,
     deductible,
     claimedAmount,
-    coverageApplied: capped,
-    reason:          "Claim approved.",
+    coverageApplied:   capped,
+    remainingCoverage: +(policy.coverageAmount - policy.coverageUsed).toFixed(2),
+    reason:            "Claim approved.",
   };
 }
 
