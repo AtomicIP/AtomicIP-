@@ -8,6 +8,7 @@
  *  - Extension must be a positive duration
  *  - New expiry must not exceed MAX_EXPIRY_EXTENSION_MS from now
  *  - Already EXPIRED swaps are recorded as errors (non-throwing)
+ *  - A swap whose expiresAt is at or before now is recorded as an error and is not revived
  *  - Only the swap's seller may extend it; any other requester is recorded as an error
  */
 
@@ -58,8 +59,13 @@ function extendOne(swap, extensionMs, now) {
   }
 
   const currentExpiry = new Date(swap.expiresAt).getTime();
-  const baseTime     = Math.max(currentExpiry, now);
-  const newExpiryMs  = baseTime + extensionMs;
+  // An expired swap must not be revived by extension, so the base is never moved forward to `now`.
+  if (currentExpiry <= now) {
+    throw new Error(
+      `Swap ${swap.swapId}: already expired at ${swap.expiresAt}; expired swaps cannot be extended.`
+    );
+  }
+  const newExpiryMs  = currentExpiry + extensionMs;
   const newExpiresAt = new Date(newExpiryMs).toISOString();
 
   return {

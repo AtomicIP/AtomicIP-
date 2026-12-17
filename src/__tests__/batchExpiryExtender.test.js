@@ -80,6 +80,32 @@ describe("extendBatchExpiry — caller authorisation (#1450)", () => {
   });
 });
 
+describe("extendBatchExpiry — expired swaps are not revived (#1449)", () => {
+  test("rejects a PENDING swap whose expiresAt is in the past", () => {
+    const expiredPending = pendingSwap("pe1", -ONE_HOUR);
+    const result = extendBatchExpiry([expiredPending], ONE_DAY, OPTS);
+    expect(result.extendedCount).toBe(0);
+    expect(result.failedCount).toBe(1);
+    expect(result.errors[0].swapId).toBe("pe1");
+    expect(result.errors[0].error).toMatch(/already expired/);
+  });
+
+  test("rejects a swap whose expiresAt is exactly now", () => {
+    const atNow = pendingSwap("pe2", 0);
+    const result = extendBatchExpiry([atNow], ONE_HOUR, OPTS);
+    expect(result.extendedCount).toBe(0);
+    expect(result.errors[0].error).toMatch(/already expired/);
+  });
+
+  test("an expired swap in a batch does not change the other swaps' results", () => {
+    const swaps = [pendingSwap("ok1"), pendingSwap("pe3", -ONE_DAY), pendingSwap("ok2")];
+    const result = extendBatchExpiry(swaps, ONE_HOUR, OPTS);
+    expect(result.extendedCount).toBe(2);
+    expect(result.results.map((r) => r.swapId)).toEqual(["ok1", "ok2"]);
+    expect(result.errors[0].swapId).toBe("pe3");
+  });
+});
+
 describe("extendBatchExpiry — extension logic", () => {
   test("extends a single PENDING swap correctly", () => {
     const result = extendBatchExpiry([pendingSwap("p1")], ONE_HOUR, OPTS);
