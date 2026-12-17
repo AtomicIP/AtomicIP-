@@ -1534,6 +1534,7 @@ pub async fn batch_initiate_swap(Json(body): Json<BatchInitiateSwapRequest>) -> 
             expiry,
         };
         cache::set_with_ttl(&cache::swap_key(swap_id), &record, SWAP_EXPIRY_SECONDS);
+        webhook::record_swap_parties(swap_id, &body.seller, &body.buyer);
         crate::analytics::record_swap_initiated();
         crate::marketplace_analytics::record_initiated(
             swap_id,
@@ -1558,6 +1559,14 @@ pub async fn batch_initiate_swap(Json(body): Json<BatchInitiateSwapRequest>) -> 
     Ok(Json(response))
 }
 
+/// Record the parties of a swap this server has only read (e.g. from the RPC
+/// layer). Must run before the cached record is invalidated.
+fn remember_swap_parties(swap_id: u64) {
+    if let Some(swap) = cache::get::<SwapRecord>(&cache::swap_key(swap_id)) {
+        webhook::record_swap_parties(swap_id, &swap.seller, &swap.buyer);
+    }
+}
+
 /// Buyer accepts a pending swap.
 #[utoipa::path(
     post,
@@ -1578,6 +1587,7 @@ pub async fn accept_swap(Path(swap_id): Path<u64>, Json(body): Json<AcceptSwapRe
     // concurrent read cannot repopulate the cache with pre-write state. A
     // state transition also changes seller/buyer list membership, so the
     // swap record and both list prefixes are invalidated.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Pending".to_string()), "Accepted".to_string());
     crate::analytics::record_swap_status("Accepted");
@@ -1610,6 +1620,7 @@ pub async fn reveal_key(Path(swap_id): Path<u64>, Json(body): Json<RevealKeyRequ
     // completed swap changes seller/buyer list membership and both parties'
     // reputation, so the record, both list prefixes, and the reputation
     // cache are all invalidated.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     cache::invalidate_prefix("reputation:");
     webhook::trigger_swap_status_changed(swap_id, Some("Accepted".to_string()), "Completed".to_string());
@@ -1641,6 +1652,7 @@ pub async fn cancel_swap(Path(swap_id): Path<u64>, Json(body): Json<CancelSwapRe
     // TODO: Call Soroban RPC to invoke atomic_swap.cancel_swap
     // #316: Invalidate AFTER the write commits (see `transfer_ip`) — the
     // swap record and both seller/buyer list prefixes.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Pending".to_string()), "Cancelled".to_string());
     crate::analytics::record_swap_status("Cancelled");
@@ -1671,6 +1683,7 @@ pub async fn cancel_expired_swap(Path(swap_id): Path<u64>, Json(body): Json<Canc
     // TODO: Call Soroban RPC to invoke atomic_swap.cancel_expired_swap
     // #316: Invalidate AFTER the write commits (see `transfer_ip`) — the
     // swap record and both seller/buyer list prefixes.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Accepted".to_string()), "Cancelled".to_string());
     crate::analytics::record_swap_status("Cancelled");

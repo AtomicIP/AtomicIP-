@@ -93,6 +93,34 @@ impl std::error::Error for WebhookError {}
 /// In-memory webhook registry.
 static REGISTRY: Lazy<DashMap<Uuid, WebhookConfig>> = Lazy::new(DashMap::new);
 
+/// The two accounts involved in a swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapParties {
+    pub seller: String,
+    pub buyer: String,
+}
+
+impl SwapParties {
+    fn includes(&self, address: &str) -> bool {
+        !address.is_empty() && (address == self.seller || address == self.buyer)
+    }
+}
+
+/// Parties of each known swap. A swap's seller and buyer never change, so this
+/// outlives the cached swap record, which is dropped on every status change.
+static SWAP_PARTIES: Lazy<DashMap<u64, SwapParties>> = Lazy::new(DashMap::new);
+
+/// Remember who is involved in a swap, so its events reach only them.
+pub fn record_swap_parties(swap_id: u64, seller: &str, buyer: &str) {
+    SWAP_PARTIES.insert(
+        swap_id,
+        SwapParties {
+            seller: seller.to_string(),
+            buyer: buyer.to_string(),
+        },
+    );
+}
+
 /// HTTP client for webhook delivery.
 ///
 /// Redirects are disabled so a permitted public URL cannot redirect to an
@@ -473,7 +501,25 @@ impl WebhookClient {
     }
 }
 
-/// Trigger webhook delivery for a swap status change.
+/// The webhooks entitled to events for `swap_id`: those subscribed to status
+/// changes and owned by the swap's seller or buyer. A swap whose parties are
+/// unknown reaches nobody.
+fn swap_event_recipients(swap_id: u64) -> Vec<WebhookConfig> {
+    let Some(parties) = SWAP_PARTIES.get(&swap_id).map(|entry| entry.clone()) else {
+        warn!(swap_id, "Swap parties unknown: no webhook notified");
+        return Vec::new();
+    };
+    REGISTRY
+        .iter()
+        .filter(|entry| {
+            supports_event(&entry.events, SWAP_STATUS_CHANGED_EVENT)
+                && parties.includes(&entry.owner)
+        })
+        .map(|entry| entry.value().clone())
+        .collect()
+}
+
+/// Trigger webhook delivery for a swap status change to the swap's parties.
 pub fn trigger_swap_status_changed(swap_id: u64, old_status: Option<String>, new_status: String) {
     let payload = WebhookPayload {
         event: SWAP_STATUS_CHANGED_EVENT.to_string(),
@@ -483,15 +529,11 @@ pub fn trigger_swap_status_changed(swap_id: u64, old_status: Option<String>, new
         timestamp: now_secs(),
     };
 
-    for entry in REGISTRY.iter() {
-        let config = entry.value();
-        if supports_event(&config.events, SWAP_STATUS_CHANGED_EVENT) {
-            let config = config.clone();
-            let payload = payload.clone();
-            tokio::spawn(async move {
-                deliver_with_retry(&config, &payload).await;
-            });
-        }
+    for config in swap_event_recipients(swap_id) {
+        let payload = payload.clone();
+        tokio::spawn(async move {
+            deliver_with_retry(&config, &payload).await;
+        });
     }
 }
 
@@ -587,6 +629,9 @@ mod tests {
 
     #[test]
     fn registration_logs_host_without_url_secrets() {
+        // Other tests log from threads with no subscriber, which would cache the
+        // callsite as disabled. A global one that ignores events prevents that.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         for (url, host) in [
             (
                 "https://private-user:private-password@hooks.example.com:8443/secret-path?token=secret-query#secret-fragment",
@@ -812,7 +857,6 @@ mod tests {
 
     #[test]
     fn registration_generates_a_secret() {
-        clear_all();
         let config = register(
             "https://example.com/hook".to_string(),
             vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
@@ -820,7 +864,7 @@ mod tests {
         );
         assert_eq!(config.secret.len(), WEBHOOK_SECRET_BYTES * 2);
         assert_eq!(config.owner, "GOWNER");
-        clear_all();
+        unregister(config.id);
     }
 
     #[test]
@@ -840,6 +884,18 @@ mod tests {
         assert_eq!(parse_signature_header("   "), None);
     }
 
+    fn request_is_complete(buf: &[u8]) -> bool {
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let length = String::from_utf8_lossy(&buf[..end])
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        buf.len() >= end + 4 + length
+    }
+
     #[tokio::test]
     async fn deliver_sends_signature_header() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -855,10 +911,10 @@ mod tests {
                         Ok(0) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                // Give the body a brief moment to arrive.
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                                let _ = socket.read(&mut chunk).await;
+                            // Stop once the headers and the whole body are in;
+                            // reading past that would block until the client
+                            // gives up.
+                            if request_is_complete(&buf) {
                                 break;
                             }
                         }
@@ -923,5 +979,58 @@ mod tests {
             id_header.split(':').nth(1).unwrap().trim(),
             config.id.to_string()
         );
+    }
+
+    // ── Event scoping (#1414) ───────────────────────────────────────────────
+
+    fn subscribe(owner: &str) -> Uuid {
+        register(
+            "https://example.com/hook".to_string(),
+            vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            owner.to_string(),
+        )
+        .id
+    }
+
+    fn recipient_ids(swap_id: u64) -> Vec<Uuid> {
+        swap_event_recipients(swap_id)
+            .into_iter()
+            .map(|config| config.id)
+            .collect()
+    }
+
+    #[test]
+    fn webhook_receives_only_its_owners_swaps() {
+        let a = subscribe("G1414-A");
+        let b = subscribe("G1414-B");
+        record_swap_parties(1_414_001, "G1414-B", "G1414-C");
+        record_swap_parties(1_414_002, "G1414-C", "G1414-A");
+
+        // A is not a party to the first swap, B is its seller.
+        assert_eq!(recipient_ids(1_414_001), vec![b]);
+        // A is the buyer of the second swap.
+        assert_eq!(recipient_ids(1_414_002), vec![a]);
+
+        unregister(a);
+        unregister(b);
+    }
+
+    #[test]
+    fn swap_with_unknown_parties_notifies_nobody() {
+        let id = subscribe("G1414-UNKNOWN");
+        assert!(recipient_ids(1_414_999).is_empty());
+        unregister(id);
+    }
+
+    #[test]
+    fn party_without_the_event_subscription_is_not_notified() {
+        let config = register(
+            "https://example.com/hook".to_string(),
+            vec!["ip.committed".to_string()],
+            "G1414-OTHER-EVENT".to_string(),
+        );
+        record_swap_parties(1_414_003, "G1414-OTHER-EVENT", "G1414-C");
+        assert!(recipient_ids(1_414_003).is_empty());
+        unregister(config.id);
     }
 }
