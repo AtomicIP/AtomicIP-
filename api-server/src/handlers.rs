@@ -64,7 +64,13 @@ static SOROBAN_CLIENT: Lazy<Arc<dyn SorobanRpcClient>> = Lazy::new(|| {
         std::process::exit(1);
     }
 
-    Arc::new(LiveSorobanRpcClient::from_env()) as Arc<dyn SorobanRpcClient>
+    match LiveSorobanRpcClient::from_env() {
+        Ok(client) => Arc::new(client) as Arc<dyn SorobanRpcClient>,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }
+    }
 });
 
 // #523/#800: Per-handler idempotency store for batch swap operations. Uses a

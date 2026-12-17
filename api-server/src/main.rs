@@ -455,6 +455,12 @@ async fn main() {
                 std::process::exit(1);
             }
         } else {
+            // The REST client is built lazily; check its configuration now so a
+            // bad value stops startup instead of the first request.
+            if let Err(e) = soroban_rpc::LiveSorobanRpcClient::from_env() {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            }
             Arc::new(graphql::LiveSorobanRpcClient::from_env())
         }
     };
