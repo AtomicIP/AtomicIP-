@@ -8,6 +8,7 @@
  *  - Extension must be a positive duration
  *  - New expiry must not exceed MAX_EXPIRY_EXTENSION_MS from now
  *  - Already EXPIRED swaps are recorded as errors (non-throwing)
+ *  - Only the swap's seller may extend it; any other requester is recorded as an error
  */
 
 const EXTENDABLE_STATES    = new Set(["PENDING", "ACTIVE"]);
@@ -41,6 +42,12 @@ function validateExtension(extension, swap) {
     );
 }
 
+function authorizeRequester(swap, requester) {
+  // Fail closed: a missing requester or a requester that is not the seller is rejected.
+  if (requester === undefined || requester === null || swap.seller !== requester)
+    throw new Error(`Swap ${swap.swapId}: requester is not the seller and cannot extend this swap.`);
+}
+
 // ── Core logic ────────────────────────────────────────────────────────────────
 
 function extendOne(swap, extensionMs, now) {
@@ -72,10 +79,10 @@ function extendOne(swap, extensionMs, now) {
  *
  * @param {Array<SwapEntry>} swaps
  * @param {Array<number>|number} extensions  - per-swap extensionMs OR single value applied to all
- * @param {{ now?: number }} [options]
+ * @param {{ now?: number, requester?: string }} [options]  - requester is the caller's identity; must match each swap's seller
  * @returns {BatchExpiryResult}
  *
- * @typedef {{ swapId: string, expiresAt: string, state: string }} SwapEntry
+ * @typedef {{ swapId: string, seller: string, expiresAt: string, state: string }} SwapEntry
  *
  * @typedef {Object} BatchExpiryResult
  * @property {number} batchSize
@@ -91,7 +98,8 @@ function extendBatchExpiry(swaps, extensions, options = {}) {
   if (swaps.length > MAX_BATCH_SIZE)
     throw new RangeError(`Batch size ${swaps.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);
 
-  const now = options.now ?? Date.now();
+  const now       = options.now ?? Date.now();
+  const requester = options.requester;
 
   const extensionArr = typeof extensions === "number"
     ? Array(swaps.length).fill(extensions)
@@ -107,6 +115,7 @@ function extendBatchExpiry(swaps, extensions, options = {}) {
     try {
       validateSwap(swaps[i], i);
       validateExtension(extensionArr[i], swaps[i]);
+      authorizeRequester(swaps[i], requester);
       results.push(extendOne(swaps[i], extensionArr[i], now));
     } catch (err) {
       errors.push({ index: i, swapId: swaps[i]?.swapId ?? null, error: err.message });
