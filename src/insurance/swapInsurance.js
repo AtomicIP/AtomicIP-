@@ -11,6 +11,8 @@
  * Premium = base_rate × coverage_multiplier × risk_factor × value
  */
 
+const { randomUUID } = require("crypto");
+
 const POLICY_TYPES = Object.freeze({
   BASIC:    "BASIC",
   STANDARD: "STANDARD",
@@ -42,10 +44,25 @@ const CLAIM_STATUSES = Object.freeze({
   APPROVED: "APPROVED",
   REJECTED: "REJECTED",
   PAID:     "PAID",
+  MANUAL_REVIEW: "MANUAL_REVIEW",
 });
 
 const MAX_COVERAGE_RATIO = 1.0;
 const DEDUCTIBLE_RATIO   = 0.05;
+
+// Numeric inputs read by assessRiskFactor. Each must be a finite number when
+// supplied; NaN and ±Infinity would otherwise propagate through Math.min/max
+// and produce a NaN premium without any error.
+const NUMERIC_RISK_FIELDS = Object.freeze([
+  "swapValue",
+  "sellerReputationScore",
+  "sellerSwapCount",
+  "previousClaimsCount",
+  "completionRate",
+  "disputeRate",
+  "priceVolatilityPct",
+  "assetLiquidityScore",
+]);
 
 /**
  * Assess a risk multiplier for a swap based on seller reputation, claim history,
@@ -57,8 +74,15 @@ const DEDUCTIBLE_RATIO   = 0.05;
  * @param {number} [swapMeta.swapValue]              - nominal swap value
  * @param {string} [swapMeta.assetCategory]          - e.g. "high_risk", "software"
  * @returns {number} risk factor ≥ 0.5 (applied as a premium multiplier)
+ * @throws {RangeError} if any supplied numeric field is not a finite number
  */
 function assessRiskFactor(swapMeta) {
+  for (const field of NUMERIC_RISK_FIELDS) {
+    const value = swapMeta[field];
+    if (value != null && !Number.isFinite(value))
+      throw new RangeError(`${field} must be a finite number, got ${String(value)}.`);
+  }
+
   let factor = 1.0;
 
   if (swapMeta.sellerReputationScore != null) {
@@ -126,21 +150,37 @@ function calculatePremium(swapValue, policyType, swapMeta = {}) {
   return { premium, riskFactor, coverageAmount, policyType, swapValue };
 }
 
+// Index of issued policies, keyed by swapId. A swap may carry at most one
+// policy; a second issuance for the same swap is rejected.
+const issuedPoliciesBySwapId = new Map();
+
+/**
+ * Clear the issued-policy index. Intended for tests and for process restarts
+ * in environments that rebuild the index from persistent storage.
+ */
+function clearPolicyIndex() {
+  issuedPoliciesBySwapId.clear();
+}
+
 /**
  * Issue an insurance policy for a swap.
  *
  * @param {{ swapId, policyType, swapValue, buyerId, swapMeta? }} req
  * @returns {InsurancePolicy}
+ * @throws {Error} if a policy has already been issued for `swapId`
  */
 function issuePolicy(req) {
   const { swapId, policyType, swapValue, buyerId, swapMeta = {} } = req;
   if (!swapId)  throw new TypeError("swapId is required.");
   if (!buyerId) throw new TypeError("buyerId is required.");
 
+  if (issuedPoliciesBySwapId.has(swapId))
+    throw new Error(`A policy has already been issued for swap '${swapId}'.`);
+
   const { premium, riskFactor, coverageAmount } = calculatePremium(swapValue, policyType, swapMeta);
 
-  return {
-    policyId:      `pol-${swapId}-${policyType.toLowerCase()}`,
+  const policy = {
+    policyId:      `pol-${randomUUID()}`,
     swapId,
     buyerId,
     policyType,
@@ -150,17 +190,33 @@ function issuePolicy(req) {
     coveredEvents: [...POLICY_COVERAGE[policyType]],
     issuedAt:      new Date().toISOString(),
     status:        "ACTIVE",
+    coverageUsed:  0,
+    paidTotal:     0,
+    claims:        [],
   };
+
+  issuedPoliciesBySwapId.set(swapId, policy);
+  return policy;
 }
 
 /**
  * File an insurance claim against a policy.
  *
+ * Approved claims are recorded on the policy and count against its aggregate
+ * coverage limit: `policy.coverageUsed` is the sum of capped covered amounts,
+ * `policy.paidTotal` the sum of payouts, and `policy.claims` the approved
+ * claims. Each approval is capped at the remaining coverage, and the policy
+ * moves to `EXHAUSTED` once `coverageUsed` reaches `coverageAmount`.
+ * The policy object is mutated in place.
+ *
  * @param {object} policy
  * @param {{ event, claimedAmount, evidence? }} claim
- * @returns {{ status, payout, reason, ... }}
+ * @returns {{ status, payout, reason, remainingCoverage?, ... }}
  */
 function fileClaim(policy, claim) {
+  if (policy?.status === "EXHAUSTED")
+    return { status: CLAIM_STATUSES.REJECTED, reason: "Policy coverage is exhausted.", payout: 0 };
+
   if (!policy || policy.status !== "ACTIVE")
     return { status: CLAIM_STATUSES.REJECTED, reason: "Policy is not active.", payout: 0 };
 
@@ -180,17 +236,34 @@ function fileClaim(policy, claim) {
   if (!evidence.trim())
     return { status: CLAIM_STATUSES.PENDING, reason: "Evidence required before approval.", payout: 0 };
 
-  const capped     = Math.min(claimedAmount, policy.coverageAmount);
+  const coverageUsed = policy.coverageUsed ?? 0;
+  const remaining    = +(policy.coverageAmount - coverageUsed).toFixed(2);
+
+  if (remaining <= 0) {
+    policy.status = "EXHAUSTED";
+    return { status: CLAIM_STATUSES.REJECTED, reason: "Policy coverage is exhausted.", payout: 0 };
+  }
+
+  const capped     = Math.min(claimedAmount, remaining);
   const deductible = +(capped * DEDUCTIBLE_RATIO).toFixed(2);
   const payout     = +(capped - deductible).toFixed(2);
 
+  policy.coverageUsed = +(coverageUsed + capped).toFixed(2);
+  policy.paidTotal    = +((policy.paidTotal ?? 0) + payout).toFixed(2);
+  if (!policy.claims) policy.claims = [];
+  policy.claims.push({ event, claimedAmount, coverageApplied: capped, deductible, payout, status: CLAIM_STATUSES.APPROVED });
+
+  if (policy.coverageUsed >= policy.coverageAmount)
+    policy.status = "EXHAUSTED";
+
   return {
-    status:          CLAIM_STATUSES.APPROVED,
+    status:            CLAIM_STATUSES.APPROVED,
     payout,
     deductible,
     claimedAmount,
-    coverageApplied: capped,
-    reason:          "Claim approved.",
+    coverageApplied:   capped,
+    remainingCoverage: +(policy.coverageAmount - policy.coverageUsed).toFixed(2),
+    reason:            "Claim approved.",
   };
 }
 
@@ -215,14 +288,20 @@ function fileClaim(policy, claim) {
 //   - ESCALATE → the dispute has not reached a final ruling; nothing is
 //                triggered until it resolves to one of the above.
 //
-// The arbitration ruling itself stands in as the claim's evidence — a buyer
-// who already went through on-chain/committee arbitration should not have to
-// separately re-litigate the same facts to satisfy `fileClaim`'s evidence
-// requirement.
+// The arbitration ruling stands in as the claim's evidence — a buyer who
+// already went through on-chain/committee arbitration should not have to
+// separately re-litigate the same facts. The ruling must be referenced by a
+// verifiable identifier (`rulingRef.eventId`, e.g. an on-chain event ID) that
+// is bound to the same swap as the policy; a bare generated string is not
+// accepted. Approvals above `MANUAL_REVIEW_THRESHOLD` are routed to manual
+// review and do not consume coverage.
 //
 // See docs/atomic-swap.md, "#876: Dispute-to-Insurance Payout Link".
 
 const DISPUTE_RESOLVED_STATE = "RESOLVED";
+
+/** Shortfalls above this amount are routed to manual review instead of auto-approval. */
+const MANUAL_REVIEW_THRESHOLD = 50_000;
 
 /**
  * Determine whether a resolved swap dispute should trigger an automatic
@@ -235,10 +314,11 @@ const DISPUTE_RESOLVED_STATE = "RESOLVED";
  * with the policy and the matching resolution result.
  *
  * @param {InsurancePolicy} policy
- * @param {{ swapId: string, newState: string, resolutionType: string, initiatorAmount: number|null, counterpartyAmount: number|null }} disputeResolution
+ * @param {{ swapId: string, newState: string, resolutionType: string, initiatorAmount: number|null, counterpartyAmount: number|null, rulingRef: { eventId: string, swapId: string } }} disputeResolution
  *        A single result entry as produced by `resolveOne`/`resolveBatchDisputes`
- *        in `src/batch/batchDisputeResolver.js`.
- * @param {{ event?: string, evidence?: string }} [options]
+ *        in `src/batch/batchDisputeResolver.js`, plus the `rulingRef` identifying
+ *        the arbitration ruling that finalised it.
+ * @param {{ event?: string, manualReviewThreshold?: number }} [options]
  * @returns {{ triggered: boolean, reason?: string, shortfall?: number, claim?: object }}
  */
 function evaluateDisputePayout(policy, disputeResolution, options = {}) {
@@ -262,12 +342,32 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
   if (shortfall <= 0)
     return { triggered: false, reason: "Buyer received full recovery from dispute resolution; no payout needed." };
 
-  const event    = options.event ?? COVERAGE_EVENTS.NON_DELIVERY;
-  const evidence = options.evidence ??
-    `Dispute for swap ${disputeResolution.swapId} resolved via ${disputeResolution.resolutionType}; ` +
-    `the arbitration ruling itself is the evidence for this claim.`;
+  const ruling = disputeResolution.rulingRef;
+  if (!ruling || typeof ruling.eventId !== "string" || ruling.eventId.trim() === "")
+    return { triggered: false, reason: "Missing verifiable arbitration ruling reference (eventId)." };
 
-  const claim = fileClaim(policy, { event, claimedAmount: shortfall, evidence });
+  if (ruling.swapId !== policy.swapId)
+    return { triggered: false, reason: "Arbitration ruling reference does not match this policy's swap." };
+
+  const event     = options.event ?? COVERAGE_EVENTS.NON_DELIVERY;
+  const threshold = options.manualReviewThreshold ?? MANUAL_REVIEW_THRESHOLD;
+
+  if (shortfall > threshold) {
+    return {
+      triggered: true,
+      shortfall,
+      claim: {
+        status:        CLAIM_STATUSES.MANUAL_REVIEW,
+        payout:        0,
+        claimedAmount: shortfall,
+        reason:        `Shortfall ${shortfall} exceeds manual review threshold ${threshold}.`,
+        rulingEventId: ruling.eventId,
+      },
+    };
+  }
+
+  const evidence = `arbitration ruling ${ruling.eventId} for swap ${policy.swapId}`;
+  const claim    = fileClaim(policy, { event, claimedAmount: shortfall, evidence });
 
   return { triggered: true, shortfall, claim };
 }
@@ -278,8 +378,8 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
  * cover their swaps.
  *
  * @param {Array<InsurancePolicy>} policies
- * @param {Array<object>} disputeResolutions - results from `resolveBatchDisputes(...).results`
- * @param {{ event?: string, evidence?: string }} [options]
+ * @param {Array<object>} disputeResolutions - results from `resolveBatchDisputes(...).results`, each with a `rulingRef`
+ * @param {{ event?: string, manualReviewThreshold?: number }} [options]
  * @returns {Array<{ swapId: string, triggered: boolean, reason?: string, shortfall?: number, claim?: object }>}
  */
 function processDisputeResolutions(policies, disputeResolutions, options = {}) {
@@ -300,6 +400,7 @@ function processDisputeResolutions(policies, disputeResolutions, options = {}) {
 module.exports = {
   calculatePremium,
   issuePolicy,
+  clearPolicyIndex,
   fileClaim,
   assessRiskFactor,
   evaluateDisputePayout,
