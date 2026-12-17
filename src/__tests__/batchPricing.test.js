@@ -122,6 +122,60 @@ describe("calculateBatchPrices — validation and bounds", () => {
   });
 });
 
+describe("#1442 — integer minor-unit money", () => {
+  test("rejects non-integer base prices, overrides and oracle prices", () => {
+    expect(() => calculateBatchPrices([{ swapId: "f", basePrice: 10.5 }])).toThrow(RangeError);
+    expect(() => calculateBatchPrices([{ swapId: "f", basePrice: 100, overridePrice: 80.5 }]))
+      .toThrow(/overridePrice must be a positive integer/);
+    expect(() => calculateBatchPrices([{ swapId: "f", basePrice: 100 }], { oracleFn: () => 70.5 }))
+      .toThrow(/oracle price must be a positive integer/);
+  });
+
+  test("totals are exact integer sums with no float drift", () => {
+    const result = calculateBatchPrices([
+      { swapId: "a", basePrice: 1 },
+      { swapId: "b", basePrice: 2 },
+    ]);
+    expect(result.totalBaseValue).toBe(3);
+    expect(result.totalFinalValue).toBe(3);
+
+    const big = calculateBatchPrices(swapsOfSize(MAX_BATCH_SIZE, 999_999_999_999));
+    expect(big.totalBaseValue).toBe(99_999_999_999_900);
+    expect(Number.isSafeInteger(big.totalBaseValue)).toBe(true);
+  });
+
+  test("rejects a total that leaves the safe integer range", () => {
+    expect(() =>
+      calculateBatchPrices([
+        { swapId: "a", basePrice: Number.MAX_SAFE_INTEGER },
+        { swapId: "b", basePrice: Number.MAX_SAFE_INTEGER },
+      ])
+    ).toThrow(RangeError);
+  });
+
+  test("reports an override above base as a surcharge, not a negative discount", () => {
+    const result = calculateBatchPrices([{ swapId: "up", basePrice: 100, overridePrice: 120 }]);
+    const [entry] = result.prices;
+
+    expect(entry).toMatchObject({ discountAmount: 0, surchargeAmount: 20, finalPrice: 120 });
+    expect(result.totalDiscount).toBe(0);
+    expect(result.totalSurcharge).toBe(20);
+    expect(result.totalFinalValue - result.totalBaseValue).toBe(20);
+  });
+
+  test("keeps discounts and surcharges separate in batch totals", () => {
+    const result = calculateBatchPrices([
+      { swapId: "down", basePrice: 100, overridePrice: 90 },
+      { swapId: "up", basePrice: 100, overridePrice: 115 },
+    ]);
+
+    expect(result.totalDiscount).toBe(10);
+    expect(result.totalSurcharge).toBe(15);
+    expect(result.totalBaseValue).toBe(200);
+    expect(result.totalFinalValue).toBe(205);
+  });
+});
+
 describe("applyBatchPriceAdjustment", () => {
   test("rounds markup and markdown deltas down", () => {
     const swaps = [{ swapId: "a", basePrice: 101 }];
