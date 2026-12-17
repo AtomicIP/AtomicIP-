@@ -100,6 +100,26 @@ describe("recordRoyaltyEvent", () => {
   test("throws on missing swapId", () => {
     expect(() => recordRoyaltyEvent([], "", calculateRoyalty(singleBeneficiary(), 1000))).toThrow(TypeError);
   });
+
+  test("recording the same sale twice leaves one set of entries (#1435)", () => {
+    const ledger = [];
+    const calc = calculateRoyalty(multiConfig(), 5_000);
+    const first = recordRoyaltyEvent(ledger, "swap-1", calc);
+    const second = recordRoyaltyEvent(ledger, "swap-1", calc);
+    expect(ledger).toHaveLength(2);
+    expect(second.map((e) => e.entryId)).toEqual(first.map((e) => e.entryId));
+
+    const { paid, totalPaid } = processPayouts(ledger, "creator-1");
+    expect(paid).toHaveLength(1);
+    expect(totalPaid).toBe(calc.payouts[0].amount);
+  });
+
+  test("a different asset in the same swap is still recorded", () => {
+    const ledger = [];
+    recordRoyaltyEvent(ledger, "swap-1", calculateRoyalty(multiConfig(), 5_000));
+    recordRoyaltyEvent(ledger, "swap-1", calculateRoyalty({ ...singleBeneficiary(), assetId: "asset-9" }, 5_000));
+    expect(ledger).toHaveLength(3);
+  });
 });
 
 describe("processPayouts", () => {

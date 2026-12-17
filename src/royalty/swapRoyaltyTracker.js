@@ -66,6 +66,13 @@ function recordRoyaltyEvent(ledger, swapId, calculation) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!swapId) throw new TypeError("swapId is required.");
 
+  // Idempotent on (swapId, assetId): replaying the same sale must not add a
+  // second set of PENDING entries, or processPayouts would pay them twice.
+  const existing = ledger.filter(
+    (e) => e.swapId === swapId && e.assetId === calculation.assetId
+  );
+  if (existing.length > 0) return existing;
+
   const createdAt = new Date().toISOString();
   const entries = calculation.payouts.map((p, i) => ({
     entryId: `${swapId}-${calculation.assetId}-${i}`,
