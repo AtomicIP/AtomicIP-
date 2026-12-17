@@ -40,6 +40,20 @@ describe("validateRoyaltyConfig", () => {
   });
 });
 
+describe("validateRoyaltyConfig shareBps types (#1434)", () => {
+  test("rejects a string shareBps that would concatenate", () => {
+    const config = { assetId: "a", rateBps: 100, beneficiaries: [{ id: "x", shareBps: "10000" }] };
+    expect(() => calculateRoyalty(config, 1000)).toThrow(TypeError);
+  });
+
+  test("rejects non-integer and out-of-range shares", () => {
+    const make = (shareBps) => ({ assetId: "a", rateBps: 100, beneficiaries: [{ id: "x", shareBps }] });
+    expect(() => calculateRoyalty(make(10_000.5), 1000)).toThrow(TypeError);
+    expect(() => calculateRoyalty(make(-1), 1000)).toThrow(RangeError);
+    expect(() => calculateRoyalty(make(undefined), 1000)).toThrow(TypeError);
+  });
+});
+
 describe("calculateRoyalty", () => {
   test("calculates correct totalRoyalty and sellerProceeds", () => {
     const result = calculateRoyalty(singleBeneficiary(), 10_000);
