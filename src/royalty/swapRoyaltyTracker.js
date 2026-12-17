@@ -95,10 +95,13 @@ function processPayouts(ledger, beneficiaryId, options = {}) {
   let remaining = maxAmount;
   const paid = [];
 
+  // maxAmount is a cumulative cap on the total paid in this call. An entry that
+  // would exceed the remaining budget is skipped, not treated as the end of the
+  // ledger, so smaller entries after it can still be paid.
   for (const entry of ledger) {
     if (entry.beneficiaryId !== beneficiaryId) continue;
     if (entry.status !== "PENDING") continue;
-    if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
+    if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
     entry.paidAt = new Date().toISOString();

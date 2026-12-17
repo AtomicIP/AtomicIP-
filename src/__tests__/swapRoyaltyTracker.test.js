@@ -139,6 +139,29 @@ describe("processPayouts", () => {
     const { paid } = processPayouts(ledger, "creator-1", { maxAmount: 1_500 });
     expect(paid).toHaveLength(1);
   });
+
+  test("maxAmount is a cumulative cap on the total paid (#1436)", () => {
+    const ledger = [
+      { entryId: "e1", beneficiaryId: "b", amount: 100, status: "PENDING" },
+      { entryId: "e2", beneficiaryId: "b", amount: 100, status: "PENDING" },
+    ];
+    const { paid, totalPaid } = processPayouts(ledger, "b", { maxAmount: 150 });
+    expect(totalPaid).toBeLessThanOrEqual(150);
+    expect(paid.map((e) => e.entryId)).toEqual(["e1"]);
+    expect(ledger[1].status).toBe("PENDING");
+  });
+
+  test("skips an oversized entry and still pays smaller later entries (#1436)", () => {
+    const ledger = [
+      { entryId: "e1", beneficiaryId: "b", amount: 500, status: "PENDING" },
+      { entryId: "e2", beneficiaryId: "b", amount: 50, status: "PENDING" },
+      { entryId: "e3", beneficiaryId: "b", amount: 40, status: "PENDING" },
+    ];
+    const { paid, totalPaid } = processPayouts(ledger, "b", { maxAmount: 100 });
+    expect(paid.map((e) => e.entryId)).toEqual(["e2", "e3"]);
+    expect(totalPaid).toBe(90);
+    expect(ledger[0].status).toBe("PENDING");
+  });
 });
 
 describe("getPendingRoyalties", () => {
