@@ -29,6 +29,12 @@
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::time::Duration;
+
+/// Longest the live client waits to establish a connection (TCP and TLS).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a whole RPC call may take, from connecting to reading the body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
@@ -138,17 +144,44 @@ pub struct LiveSorobanRpcClient {
 impl LiveSorobanRpcClient {
     /// Create a new client, reading `SOROBAN_RPC_URL` and
     /// `IP_REGISTRY_CONTRACT` from the environment.
-    pub fn from_env() -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Fails if `IP_REGISTRY_CONTRACT` is unset or blank, so that requests are
+    /// never sent with an empty contract address.
+    pub fn from_env() -> Result<Self, SorobanRpcError> {
         let rpc_url = env::var("SOROBAN_RPC_URL")
             .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_string());
-        let contract_id = env::var("IP_REGISTRY_CONTRACT")
-            .unwrap_or_else(|_| "".to_string());
+        let contract_id = env::var("IP_REGISTRY_CONTRACT").unwrap_or_default();
 
-        Self {
-            http: reqwest::Client::new(),
+        Self::new(rpc_url, contract_id, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    fn new(
+        rpc_url: String,
+        contract_id: String,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, SorobanRpcError> {
+        let contract_id = contract_id.trim().to_string();
+        if contract_id.is_empty() {
+            return Err(SorobanRpcError::Internal(
+                "IP_REGISTRY_CONTRACT is not set".to_string(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .build()
+            .map_err(|e| {
+                SorobanRpcError::Internal(format!("failed to build HTTP client: {e}"))
+            })?;
+
+        Ok(Self {
+            http,
             rpc_url,
             contract_id,
-        }
+        })
     }
 
     /// Build a minimal `simulateTransaction` payload for `commit_ip`.
@@ -266,7 +299,14 @@ impl SorobanRpcClient for LiveSorobanRpcClient {
         let body: JsonRpcResponse = response
             .json()
             .await
-            .map_err(|e| SorobanRpcError::Internal(e.to_string()))?;
+            .map_err(|e| {
+                // The timeout can also expire while the body is being read.
+                if e.is_timeout() {
+                    SorobanRpcError::Unavailable(e.to_string())
+                } else {
+                    SorobanRpcError::Internal(e.to_string())
+                }
+            })?;
 
         // ── Error mapping ─────────────────────────────────────────────────────
         if !status.is_success() {
@@ -542,6 +582,100 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(SorobanRpcError::Unavailable(_))));
+    }
+
+    // ── Configuration and timeouts (#1413) ────────────────────────────────────
+
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+
+    #[test]
+    fn test_live_client_rejects_empty_or_blank_contract_id() {
+        for contract_id in ["", "   "] {
+            let result = LiveSorobanRpcClient::new(
+                "http://localhost:8000".to_string(),
+                contract_id.to_string(),
+                CONNECT_TIMEOUT,
+                REQUEST_TIMEOUT,
+            );
+            assert!(
+                matches!(result, Err(SorobanRpcError::Internal(ref msg)) if msg.contains("IP_REGISTRY_CONTRACT")),
+                "contract id {contract_id:?} must be rejected"
+            );
+        }
+    }
+
+    /// A server that accepts connections, writes `preamble`, then goes silent
+    /// while keeping every socket open.
+    async fn stalled_server(preamble: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                if !preamble.is_empty() {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(preamble.as_bytes()).await;
+                }
+                held.push(socket);
+            }
+        });
+        addr
+    }
+
+    /// Call `commit_ip` and require an `Unavailable` error well before the
+    /// stalled server would ever answer.
+    async fn assert_times_out(url: String, connect: Duration, request: Duration) {
+        let client =
+            LiveSorobanRpcClient::new(url, "CONTRACT123".to_string(), connect, request).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.commit_ip("GOWNER123", HASH),
+        )
+        .await
+        .expect("the client timeout must fire");
+        assert!(
+            matches!(result, Err(SorobanRpcError::Unavailable(_))),
+            "expected Unavailable, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_timeout_when_server_never_responds() {
+        let addr = stalled_server("").await;
+        assert_times_out(
+            format!("http://{addr}"),
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_request_timeout_when_response_body_stalls() {
+        let addr = stalled_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+        )
+        .await;
+        assert_times_out(
+            format!("http://{addr}"),
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_connect_timeout_when_tls_handshake_stalls() {
+        let addr = stalled_server("").await;
+        assert_times_out(
+            format!("https://{addr}"),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        )
+        .await;
     }
 
     // ── parse_commit_ip_result ────────────────────────────────────────────────

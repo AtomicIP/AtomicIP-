@@ -385,6 +385,9 @@ mod rate_limit_bypass_tests {
         assert_eq!(
             parse_forwarded_for(Some("203.0.113.7, 10.0.0.1")),
             ParseOutcome::Ok
+        );
+    }
+
     // ── #1215: X-Forwarded-For trust tests ────────────────────────────────────
 
     /// Resolves the client identity used for rate-limit bucketing.
@@ -492,6 +495,9 @@ mod rate_limit_bypass_tests {
         assert!(
             should_limit,
             "A request whose rate-limit inputs failed to parse must not bypass the limit"
+        );
+    }
+
     fn test_xff_from_trusted_proxy_is_honored() {
         let trusted_proxies = ["10.0.0.1"];
         let peer_addr = "10.0.0.1"; // Allowlisted proxy

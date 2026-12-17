@@ -3,7 +3,6 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use axum::http::StatusCode;
-use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use once_cell::sync::Lazy;
 use rand::RngCore;
@@ -13,6 +12,8 @@ use serde_json::json;
 use sha2::Sha256;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+use crate::storage::{self, DurableStore, StoreError};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -69,6 +70,8 @@ pub enum WebhookError {
     NoAddress(String),
     /// Delivery failed.
     Delivery(String),
+    /// The registration could not be saved.
+    Storage(String),
 }
 
 impl fmt::Display for WebhookError {
@@ -84,14 +87,55 @@ impl fmt::Display for WebhookError {
             }
             WebhookError::NoAddress(host) => write!(f, "host {host} did not resolve to any address"),
             WebhookError::Delivery(reason) => write!(f, "webhook delivery failed: {reason}"),
+            WebhookError::Storage(reason) => write!(f, "webhook storage failed: {reason}"),
         }
     }
 }
 
 impl std::error::Error for WebhookError {}
 
-/// In-memory webhook registry.
-static REGISTRY: Lazy<DashMap<Uuid, WebhookConfig>> = Lazy::new(DashMap::new);
+/// Storage namespace of registrations, keyed by webhook id.
+const WEBHOOKS: &str = "webhooks";
+/// Storage namespace of swap parties, keyed by swap id.
+const SWAP_PARTIES: &str = "swap_parties";
+
+/// The two accounts involved in a swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapParties {
+    pub seller: String,
+    pub buyer: String,
+}
+
+impl SwapParties {
+    fn includes(&self, address: &str) -> bool {
+        !address.is_empty() && (address == self.seller || address == self.buyer)
+    }
+}
+
+/// Remember who is involved in a swap, so its events reach only them. A swap's
+/// seller and buyer never change, so this is kept apart from the cached swap
+/// record, which is dropped on every status change.
+pub fn record_swap_parties(swap_id: u64, seller: &str, buyer: &str) {
+    let parties = SwapParties {
+        seller: seller.to_string(),
+        buyer: buyer.to_string(),
+    };
+    if let Err(e) = storage::global().and_then(|store| save_parties(store, swap_id, &parties)) {
+        error!(swap_id, error = %e, "Failed to record swap parties");
+    }
+}
+
+fn save_parties(store: &DurableStore, swap_id: u64, parties: &SwapParties) -> Result<(), StoreError> {
+    store.put(SWAP_PARTIES, &swap_id.to_string(), encode(parties)?)
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|e| StoreError(format!("failed encoding record: {e}")))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, StoreError> {
+    serde_json::from_str(raw).map_err(|e| StoreError(format!("invalid stored record: {e}")))
+}
 
 /// HTTP client for webhook delivery.
 ///
@@ -202,7 +246,20 @@ pub fn now_secs() -> u64 {
 /// Register a new webhook for `owner`. The generated secret is returned once
 /// inside the config; callers must surface it in the registration response and
 /// must not include it in listings.
-pub fn register(url: String, events: Vec<String>, owner: String) -> WebhookConfig {
+pub fn register(
+    url: String,
+    events: Vec<String>,
+    owner: String,
+) -> Result<WebhookConfig, StoreError> {
+    register_in(storage::global()?, url, events, owner)
+}
+
+fn register_in(
+    store: &DurableStore,
+    url: String,
+    events: Vec<String>,
+    owner: String,
+) -> Result<WebhookConfig, StoreError> {
     let config = WebhookConfig {
         id: Uuid::new_v4(),
         url,
@@ -211,14 +268,23 @@ pub fn register(url: String, events: Vec<String>, owner: String) -> WebhookConfi
         owner,
         secret: generate_webhook_secret(),
     };
-    REGISTRY.insert(config.id, config.clone());
+    store.put(WEBHOOKS, &config.id.to_string(), encode(&config)?)?;
     info!(
         webhook_id = %config.id,
-        url = %config.url,
+        host = log_host(&config.url).as_str(),
         owner = %config.owner,
         "Webhook registered"
     );
-    config
+    Ok(config)
+}
+
+/// Host portion of a webhook URL, safe to log. The path, query, fragment,
+/// port and userinfo can all carry secrets.
+fn log_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 pub fn supports_event(events: &[String], event: &str) -> bool {
@@ -227,29 +293,37 @@ pub fn supports_event(events: &[String], event: &str) -> bool {
         .any(|registered| registered == event || registered == "*")
 }
 
-/// Unregister a webhook by ID.
-pub fn unregister(id: Uuid) -> bool {
-    if REGISTRY.remove(&id).is_some() {
+/// Unregister a webhook by ID, returning whether it existed.
+pub fn unregister(id: Uuid) -> Result<bool, StoreError> {
+    let removed = storage::global()?.remove(WEBHOOKS, &id.to_string())?;
+    if removed {
         info!(webhook_id = %id, "Webhook unregistered");
-        true
-    } else {
-        false
     }
+    Ok(removed)
 }
 
 /// Look up a webhook by ID.
-pub fn get(id: Uuid) -> Option<WebhookConfig> {
-    REGISTRY.get(&id).map(|entry| entry.clone())
+pub fn get(id: Uuid) -> Result<Option<WebhookConfig>, StoreError> {
+    storage::global()?
+        .get(WEBHOOKS, &id.to_string())?
+        .map(|raw| decode(&raw))
+        .transpose()
 }
 
 /// List all registered webhooks.
-pub fn list_all() -> Vec<WebhookConfig> {
-    REGISTRY.iter().map(|entry| entry.clone()).collect()
+pub fn list_all() -> Result<Vec<WebhookConfig>, StoreError> {
+    list_in(storage::global()?)
+}
+
+fn list_in(store: &DurableStore) -> Result<Vec<WebhookConfig>, StoreError> {
+    store.all(WEBHOOKS)?.values().map(|raw| decode(raw)).collect()
 }
 
 /// Remove every registered webhook. Intended for tests.
 pub fn clear_all() {
-    REGISTRY.clear();
+    if let Err(e) = storage::global().and_then(|store| store.clear(WEBHOOKS)) {
+        error!(error = %e, "Failed to clear webhooks");
+    }
 }
 
 /// Build the canonical bytes that are signed: `"{timestamp}.{body}"`.
@@ -464,7 +538,28 @@ impl WebhookClient {
     }
 }
 
-/// Trigger webhook delivery for a swap status change.
+/// The webhooks entitled to events for `swap_id`: those subscribed to status
+/// changes and owned by the swap's seller or buyer. A swap whose parties are
+/// unknown reaches nobody.
+fn swap_event_recipients(
+    store: &DurableStore,
+    swap_id: u64,
+) -> Result<Vec<WebhookConfig>, StoreError> {
+    let Some(raw) = store.get(SWAP_PARTIES, &swap_id.to_string())? else {
+        warn!(swap_id, "Swap parties unknown: no webhook notified");
+        return Ok(Vec::new());
+    };
+    let parties: SwapParties = decode(&raw)?;
+    Ok(list_in(store)?
+        .into_iter()
+        .filter(|config| {
+            supports_event(&config.events, SWAP_STATUS_CHANGED_EVENT)
+                && parties.includes(&config.owner)
+        })
+        .collect())
+}
+
+/// Trigger webhook delivery for a swap status change to the swap's parties.
 pub fn trigger_swap_status_changed(swap_id: u64, old_status: Option<String>, new_status: String) {
     let payload = WebhookPayload {
         event: SWAP_STATUS_CHANGED_EVENT.to_string(),
@@ -474,15 +569,19 @@ pub fn trigger_swap_status_changed(swap_id: u64, old_status: Option<String>, new
         timestamp: now_secs(),
     };
 
-    for entry in REGISTRY.iter() {
-        let config = entry.value();
-        if supports_event(&config.events, SWAP_STATUS_CHANGED_EVENT) {
-            let config = config.clone();
-            let payload = payload.clone();
-            tokio::spawn(async move {
-                deliver_with_retry(&config, &payload).await;
-            });
+    let recipients = match storage::global().and_then(|store| swap_event_recipients(store, swap_id)) {
+        Ok(recipients) => recipients,
+        Err(e) => {
+            error!(swap_id, error = %e, "Webhook notification skipped");
+            return;
         }
+    };
+
+    for config in recipients {
+        let payload = payload.clone();
+        tokio::spawn(async move {
+            deliver_with_retry(&config, &payload).await;
+        });
     }
 }
 
@@ -578,6 +677,9 @@ mod tests {
 
     #[test]
     fn registration_logs_host_without_url_secrets() {
+        // Other tests log from threads with no subscriber, which would cache the
+        // callsite as disabled. A global one that ignores events prevents that.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         for (url, host) in [
             (
                 "https://private-user:private-password@hooks.example.com:8443/secret-path?token=secret-query#secret-fragment",
@@ -599,12 +701,12 @@ mod tests {
                 .finish();
             let events = vec![SWAP_STATUS_CHANGED_EVENT.to_string()];
             let config = tracing::subscriber::with_default(subscriber, || {
-                register(url.to_string(), events.clone())
+                register(url.to_string(), events.clone(), "GOWNER".to_string()).unwrap()
             });
             // Registration must still retain the original delivery configuration.
             assert_eq!(config.url, url);
             assert_eq!(config.events, events);
-            assert!(unregister(config.id));
+            assert!(unregister(config.id).unwrap());
 
             let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
             assert!(logs.contains("Webhook registered"));
@@ -803,15 +905,15 @@ mod tests {
 
     #[test]
     fn registration_generates_a_secret() {
-        clear_all();
         let config = register(
             "https://example.com/hook".to_string(),
             vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
             "GOWNER".to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(config.secret.len(), WEBHOOK_SECRET_BYTES * 2);
         assert_eq!(config.owner, "GOWNER");
-        clear_all();
+        unregister(config.id).unwrap();
     }
 
     #[test]
@@ -831,6 +933,18 @@ mod tests {
         assert_eq!(parse_signature_header("   "), None);
     }
 
+    fn request_is_complete(buf: &[u8]) -> bool {
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let length = String::from_utf8_lossy(&buf[..end])
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        buf.len() >= end + 4 + length
+    }
+
     #[tokio::test]
     async fn deliver_sends_signature_header() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -846,10 +960,10 @@ mod tests {
                         Ok(0) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                // Give the body a brief moment to arrive.
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                                let _ = socket.read(&mut chunk).await;
+                            // Stop once the headers and the whole body are in;
+                            // reading past that would block until the client
+                            // gives up.
+                            if request_is_complete(&buf) {
                                 break;
                             }
                         }
@@ -914,5 +1028,94 @@ mod tests {
             id_header.split(':').nth(1).unwrap().trim(),
             config.id.to_string()
         );
+    }
+
+    // ── Event scoping (#1414) ───────────────────────────────────────────────
+
+    fn subscribe(owner: &str) -> Uuid {
+        register(
+            "https://example.com/hook".to_string(),
+            vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            owner.to_string(),
+        )
+        .unwrap()
+        .id
+    }
+
+    fn recipient_ids(swap_id: u64) -> Vec<Uuid> {
+        swap_event_recipients(storage::global().unwrap(), swap_id)
+            .unwrap()
+            .into_iter()
+            .map(|config| config.id)
+            .collect()
+    }
+
+    #[test]
+    fn webhook_receives_only_its_owners_swaps() {
+        let a = subscribe("G1414-A");
+        let b = subscribe("G1414-B");
+        record_swap_parties(1_414_001, "G1414-B", "G1414-C");
+        record_swap_parties(1_414_002, "G1414-C", "G1414-A");
+
+        // A is not a party to the first swap, B is its seller.
+        assert_eq!(recipient_ids(1_414_001), vec![b]);
+        // A is the buyer of the second swap.
+        assert_eq!(recipient_ids(1_414_002), vec![a]);
+
+        unregister(a).unwrap();
+        unregister(b).unwrap();
+    }
+
+    #[test]
+    fn swap_with_unknown_parties_notifies_nobody() {
+        let id = subscribe("G1414-UNKNOWN");
+        assert!(recipient_ids(1_414_999).is_empty());
+        unregister(id).unwrap();
+    }
+
+    #[test]
+    fn party_without_the_event_subscription_is_not_notified() {
+        let config = register(
+            "https://example.com/hook".to_string(),
+            vec!["ip.committed".to_string()],
+            "G1414-OTHER-EVENT".to_string(),
+        )
+        .unwrap();
+        record_swap_parties(1_414_003, "G1414-OTHER-EVENT", "G1414-C");
+        assert!(recipient_ids(1_414_003).is_empty());
+        unregister(config.id).unwrap();
+    }
+
+    // ── Persistence (#1415) ─────────────────────────────────────────────────
+
+    #[test]
+    fn registrations_and_parties_survive_a_restart() {
+        let dir = storage::test_dir();
+
+        let before = DurableStore::files(&dir);
+        let config = register_in(
+            &before,
+            "https://example.com/hook".to_string(),
+            vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            "G1415-SELLER".to_string(),
+        )
+        .unwrap();
+        let parties = SwapParties {
+            seller: "G1415-SELLER".to_string(),
+            buyer: "G1415-BUYER".to_string(),
+        };
+        save_parties(&before, 7, &parties).unwrap();
+        drop(before);
+
+        let after = DurableStore::files(&dir);
+        let restored = list_in(&after).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, config.id);
+        assert_eq!(restored[0].url, config.url);
+        assert_eq!(restored[0].owner, config.owner);
+        assert_eq!(restored[0].secret, config.secret, "signatures must still verify");
+        assert_eq!(swap_event_recipients(&after, 7).unwrap().len(), 1);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
