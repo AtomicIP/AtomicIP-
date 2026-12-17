@@ -12,8 +12,12 @@ const validSwap = (id, price = 100, conditions = [], overrides = {}) => ({
   swapId: id,
   price,
   conditions,
+  state: "Accepted",
+  funded: true,
   ...overrides,
 });
+
+const PRICE_CONDITION = { type: "PRICE_BELOW", threshold: 1000 };
 
 const NOW = 1_700_000_000_000;
 
@@ -189,11 +193,9 @@ describe("evaluateCondition — single condition evaluation", () => {
 });
 
 describe("evaluateSwapConditions — compound conditions", () => {
-  test("swap with no conditions is eligible by default", () => {
+  test("swap with no conditions is rejected (at least one condition required)", () => {
     const swap = validSwap("s1", 100, []);
-    const { eligible, conditionResults } = evaluateSwapConditions(swap);
-    expect(eligible).toBe(true);
-    expect(conditionResults).toEqual([]);
+    expect(() => evaluateSwapConditions(swap)).toThrow(/at least one condition/);
   });
 
   test("swap is eligible when all multiple conditions pass", () => {
@@ -252,7 +254,7 @@ describe("processBatchConditionalCompletion — execution and partial-batch succ
     const swaps = [
       validSwap("s1", 50, [{ type: ConditionType.PRICE_BELOW, threshold: 100 }]), // eligible
       validSwap("s2", 150, [{ type: ConditionType.PRICE_BELOW, threshold: 100 }]), // ineligible
-      validSwap("s3", 30, [], { keyHash: "k3" }), // eligible (no conditions)
+      validSwap("s3", 30, [{ type: ConditionType.KEY_VALID, expectedKeyHash: "k3" }], { keyHash: "k3" }), // eligible
     ];
     const result = processBatchConditionalCompletion(swaps, { nowMs: NOW });
 
@@ -283,6 +285,48 @@ describe("processBatchConditionalCompletion — execution and partial-batch succ
     expect(result.completed).toBe(0);
     expect(result.skipped).toBe(2);
     expect(result.failed).toBe(0);
+  });
+});
+
+describe("processBatchConditionalCompletion — completion gate (#1451)", () => {
+  test("records an error and does not complete an unfunded swap", () => {
+    const swaps = [validSwap("u1", 50, [PRICE_CONDITION], { funded: false })];
+    const result = processBatchConditionalCompletion(swaps, { nowMs: NOW });
+    expect(result.completed).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0].swapId).toBe("u1");
+    expect(result.errors[0].error).toMatch(/funded/);
+  });
+
+  test("records an error and does not complete a swap that is not Accepted", () => {
+    const swaps = [
+      validSwap("p1", 50, [PRICE_CONDITION], { state: "Pending" }),
+      validSwap("c1", 50, [PRICE_CONDITION], { state: "Completed" }),
+    ];
+    const result = processBatchConditionalCompletion(swaps, { nowMs: NOW });
+    expect(result.completed).toBe(0);
+    expect(result.failed).toBe(2);
+    expect(result.errors[0].error).toMatch(/only Accepted swaps/);
+  });
+
+  test("records an error for an empty condition list instead of completing the swap", () => {
+    const swaps = [validSwap("e1", 50, [])];
+    const result = processBatchConditionalCompletion(swaps, { nowMs: NOW });
+    expect(result.completed).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0].swapId).toBe("e1");
+    expect(result.errors[0].error).toMatch(/at least one condition/);
+  });
+
+  test("filterEligibleSwaps and isSwapEligible exclude unfunded and condition-less swaps", () => {
+    const swaps = [
+      validSwap("ok", 50, [PRICE_CONDITION]),
+      validSwap("unfunded", 50, [PRICE_CONDITION], { funded: false }),
+      validSwap("empty", 50, []),
+    ];
+    expect(filterEligibleSwaps(swaps).map((s) => s.swapId)).toEqual(["ok"]);
+    expect(isSwapEligible(swaps[1])).toBe(false);
+    expect(isSwapEligible(swaps[2])).toBe(false);
   });
 });
 

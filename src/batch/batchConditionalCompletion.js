@@ -9,9 +9,13 @@
  *  - PRICE_BELOW    : swap price is below a threshold
  *  - TIME_AFTER     : current timestamp is after a given epoch (ms)
  *  - CUSTOM         : caller-supplied predicate function
+ *
+ * A swap can only be completed when it is Accepted and funded, and it must
+ * declare at least one condition. Violations are recorded as errors.
  */
 
 const MAX_BATCH_SIZE = 100;
+const COMPLETABLE_STATE = "Accepted";
 
 // ── Condition types ───────────────────────────────────────────────────────────
 
@@ -33,6 +37,15 @@ function validateSwapEntry(swap, index) {
     throw new RangeError(`Entry at index ${index}: price must be a positive number.`);
   if (!Array.isArray(swap.conditions))
     throw new TypeError(`Entry at index ${index}: conditions must be an array.`);
+}
+
+function assertCompletable(swap) {
+  if (swap.state !== COMPLETABLE_STATE)
+    throw new Error(
+      `Swap ${swap.swapId}: only ${COMPLETABLE_STATE} swaps can be completed (got '${swap.state}').`
+    );
+  if (swap.funded !== true)
+    throw new Error(`Swap ${swap.swapId}: swap must be funded before it can be completed.`);
 }
 
 function validateCondition(cond, swapId) {
@@ -109,8 +122,9 @@ function evaluateCondition(condition, swap, ctx = {}) {
  * @returns {{ eligible: boolean, conditionResults: object[] }}
  */
 function evaluateSwapConditions(swap, ctx = {}) {
+  assertCompletable(swap);
   if (swap.conditions.length === 0) {
-    return { eligible: true, conditionResults: [] };
+    throw new Error(`Swap ${swap.swapId}: at least one condition is required for conditional completion.`);
   }
 
   const conditionResults = swap.conditions.map((cond) => {
@@ -186,7 +200,7 @@ function processBatchConditionalCompletion(swaps, ctx = {}) {
  *
  * @param {object[]} swaps
  * @param {object}   [ctx]
- * @returns {object[]} eligible swaps
+ * @returns {object[]} eligible swaps (Accepted, funded, with at least one passing condition set)
  */
 function filterEligibleSwaps(swaps, ctx = {}) {
   if (!Array.isArray(swaps)) throw new TypeError("swaps must be an array.");
