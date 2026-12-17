@@ -137,8 +137,8 @@ pub fn verify_stellar_signature(
     Ok(verifying_key.verify(&message_hash, &signature).is_ok())
 }
 
-/// Auth middleware: extracts Bearer token, validates JWT, injects Claims into extensions.
-pub async fn require_auth(mut req: Request, next: Next) -> Result<Response, AuthError> {
+/// Validates the Bearer access token in `req` and returns its claims.
+fn access_claims(req: &Request) -> Result<Claims, AuthError> {
     let auth_header = req
         .headers()
         .get(AUTHORIZATION)
@@ -164,8 +164,24 @@ pub async fn require_auth(mut req: Request, next: Next) -> Result<Response, Auth
     if claims.address.is_empty() {
         claims.address = claims.sub.clone();
     }
+    Ok(claims)
+}
+
+/// Auth middleware: extracts Bearer token, validates JWT, injects Claims into extensions.
+pub async fn require_auth(mut req: Request, next: Next) -> Result<Response, AuthError> {
+    let claims = access_claims(&req)?;
     req.extensions_mut().insert(AuthExtension(claims));
     Ok(next.run(req).await)
+}
+
+/// Like [`require_auth`], but never rejects. A valid Bearer token injects
+/// [`AuthExtension`]; a missing or invalid token leaves the request anonymous,
+/// so handlers decide what anonymous callers may see (#1419, #1420).
+pub async fn optional_auth(mut req: Request, next: Next) -> Response {
+    if let Ok(claims) = access_claims(&req) {
+        req.extensions_mut().insert(AuthExtension(claims));
+    }
+    next.run(req).await
 }
 
 /// Custom auth errors with HTTP responses.

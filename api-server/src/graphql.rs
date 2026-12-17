@@ -187,6 +187,27 @@ pub trait SorobanRpcClient: Send + Sync {
     async fn get_reputation(&self, address: &str) -> Result<Option<Reputation>, String>;
 }
 
+/// Largest page a swap list query may return in one call (#1418).
+pub const MAX_SWAP_PAGE_LIMIT: u64 = 100;
+/// Page size used when a swap list query does not pass `limit` (#1418).
+pub const DEFAULT_SWAP_PAGE_LIMIT: u64 = 50;
+
+/// Clamps a page size already known to be non-zero to [`MAX_SWAP_PAGE_LIMIT`] (#1418).
+/// Zero is raised to 1 so the RPC boundary can never request an empty page.
+pub fn clamp_swap_page_limit(limit: u64) -> u64 {
+    limit.clamp(1, MAX_SWAP_PAGE_LIMIT)
+}
+
+/// Resolves the `limit` argument of a swap list query (#1418): defaults when
+/// unset, rejects zero, and clamps anything above [`MAX_SWAP_PAGE_LIMIT`].
+pub fn normalize_swap_page_limit(limit: Option<u64>) -> Result<u64, String> {
+    match limit {
+        None => Ok(DEFAULT_SWAP_PAGE_LIMIT),
+        Some(0) => Err("limit must be at least 1".to_string()),
+        Some(requested) => Ok(clamp_swap_page_limit(requested)),
+    }
+}
+
 /// Mock implementation for testing.
 ///
 /// All responses include a `mock: true` marker so callers can detect that they
@@ -299,27 +320,31 @@ impl SorobanRpcClient for LiveSorobanRpcClient {
         ))
     }
 
-    async fn get_swaps_by_seller(&self, seller: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+    async fn get_swaps_by_seller(&self, seller: &str, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+        // #1418: the RPC boundary enforces the page cap too, not only the resolver.
+        let limit = clamp_swap_page_limit(limit);
         Err(format!(
             "LiveSorobanRpcClient.get_swaps_by_seller({}) not yet implemented; \
-             contract={}",
-            seller, self.contract_id
+             contract={} limit={}",
+            seller, self.contract_id, limit
         ))
     }
 
-    async fn get_swaps_by_buyer(&self, buyer: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+    async fn get_swaps_by_buyer(&self, buyer: &str, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+        let limit = clamp_swap_page_limit(limit);
         Err(format!(
             "LiveSorobanRpcClient.get_swaps_by_buyer({}) not yet implemented; \
-             contract={}",
-            buyer, self.contract_id
+             contract={} limit={}",
+            buyer, self.contract_id, limit
         ))
     }
 
-    async fn get_swaps_by_ip(&self, ip_id: u64, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+    async fn get_swaps_by_ip(&self, ip_id: u64, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+        let limit = clamp_swap_page_limit(limit);
         Err(format!(
             "LiveSorobanRpcClient.get_swaps_by_ip({}) not yet implemented; \
-             contract={}",
-            ip_id, self.contract_id
+             contract={} limit={}",
+            ip_id, self.contract_id, limit
         ))
     }
 
@@ -378,6 +403,27 @@ fn get_rpc_client(ctx: &Context<'_>) -> Result<Arc<dyn SorobanRpcClient>, async_
         .map_err(|_| async_graphql::Error::new("GraphQL RPC client is not configured"))
 }
 
+/// Address of the authenticated caller, attached to the request by the HTTP
+/// layer when a valid bearer token is presented (#1419). Absent for anonymous
+/// requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerAddress(pub String);
+
+/// Message returned for every caller who may not read a swap's dispute
+/// evidence. Unknown swaps get the same message, so the response does not
+/// reveal whether a swap exists (#1419).
+pub const DISPUTE_EVIDENCE_FORBIDDEN: &str =
+    "dispute evidence is only visible to the swap's seller, buyer or arbitrator";
+
+/// Whether `caller` is a party to `swap`: its seller, its buyer, or its arbitrator (#1419).
+pub fn is_swap_party(swap: &SwapRecord, caller: &str) -> bool {
+    swap.seller == caller || swap.buyer == caller || swap.arbitrator.as_deref() == Some(caller)
+}
+
+fn caller_address(ctx: &Context<'_>) -> Option<String> {
+    ctx.data_opt::<CallerAddress>().map(|caller| caller.0.clone())
+}
+
 fn get_broadcaster(ctx: &Context<'_>) -> Arc<SubscriptionBroadcaster> {
     ctx.data::<Arc<SubscriptionBroadcaster>>()
         .cloned()
@@ -414,8 +460,9 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
-        in_soroban_rpc_span("get_swaps_by_seller", || rpc_client.get_swaps_by_seller(&seller, limit.unwrap_or(50), cursor))
+        in_soroban_rpc_span("get_swaps_by_seller", || rpc_client.get_swaps_by_seller(&seller, limit, cursor))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
@@ -428,8 +475,9 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
-        in_soroban_rpc_span("get_swaps_by_buyer", || rpc_client.get_swaps_by_buyer(&buyer, limit.unwrap_or(50), cursor))
+        in_soroban_rpc_span("get_swaps_by_buyer", || rpc_client.get_swaps_by_buyer(&buyer, limit, cursor))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
@@ -442,22 +490,41 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
-        in_soroban_rpc_span("get_swaps_by_ip", || rpc_client.get_swaps_by_ip(ip_id, limit.unwrap_or(50), cursor))
+        in_soroban_rpc_span("get_swaps_by_ip", || rpc_client.get_swaps_by_ip(ip_id, limit, cursor))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
 
-    /// Retrieve all dispute evidence hashes for a swap.
+    /// Retrieve dispute evidence hashes for a swap. Requires authentication, and
+    /// the caller must be the swap's seller, buyer or arbitrator (#1419).
     async fn dispute_evidence(&self, ctx: &Context<'_>, swap_id: u64) -> Result<Vec<DisputeEvidence>, async_graphql::Error> {
+        let Some(caller) = caller_address(ctx) else {
+            return Err(async_graphql::Error::new("authentication required"));
+        };
         let rpc_client = get_rpc_client(ctx)?;
+        let swap = in_soroban_rpc_span("get_swap_record", || rpc_client.get_swap_record(swap_id))
+            .await
+            .map_err(|e| async_graphql::Error::new(e))?;
+        match swap {
+            Some(swap) if is_swap_party(&swap, &caller) => {}
+            _ => return Err(async_graphql::Error::new(DISPUTE_EVIDENCE_FORBIDDEN)),
+        }
         in_soroban_rpc_span("get_dispute_evidence", || rpc_client.get_dispute_evidence(swap_id))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
 
-    /// Get reputation information for a user.
+    /// Get reputation information for an address.
+    ///
+    /// Policy (#1419): reputation is visible only to authenticated callers. Any
+    /// authenticated caller may read any address, because a buyer needs a
+    /// seller's record before accepting a swap. Anonymous callers get an error.
     async fn reputation(&self, ctx: &Context<'_>, address: String) -> Result<Option<Reputation>, async_graphql::Error> {
+        if caller_address(ctx).is_none() {
+            return Err(async_graphql::Error::new("authentication required"));
+        }
         let rpc_client = get_rpc_client(ctx)?;
         in_soroban_rpc_span("get_reputation", || rpc_client.get_reputation(&address))
             .await
@@ -1184,6 +1251,91 @@ mod tests {
     use futures::StreamExt;
     use tokio_stream::wrappers::BroadcastStream;
 
+    // ── Swap page-size limits (#1418) ─────────────────────────────────────────
+
+    /// Records every `limit` the swap list methods receive.
+    #[derive(Default)]
+    struct LimitRecorder {
+        seen: std::sync::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SorobanRpcClient for LimitRecorder {
+        async fn get_ip_record(&self, _ip_id: u64) -> Result<Option<IpRecord>, String> { Ok(None) }
+        async fn get_ips_by_owner(&self, _owner: &str) -> Result<Vec<u64>, String> { Ok(vec![]) }
+        async fn get_swap_record(&self, _swap_id: u64) -> Result<Option<SwapRecord>, String> { Ok(None) }
+        async fn get_swaps_by_seller(&self, _seller: &str, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            self.seen.lock().unwrap().push(limit);
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_buyer(&self, _buyer: &str, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            self.seen.lock().unwrap().push(limit);
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_ip(&self, _ip_id: u64, limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            self.seen.lock().unwrap().push(limit);
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_dispute_evidence(&self, _swap_id: u64) -> Result<Vec<DisputeEvidence>, String> { Ok(vec![]) }
+        async fn get_reputation(&self, _address: &str) -> Result<Option<Reputation>, String> { Ok(None) }
+    }
+
+    fn recording_schema() -> (AtomicIpSchema, Arc<LimitRecorder>) {
+        let recorder = Arc::new(LimitRecorder::default());
+        let client: Arc<dyn SorobanRpcClient> = recorder.clone();
+        (build_schema_with_context(client), recorder)
+    }
+
+    #[tokio::test]
+    async fn swap_list_limit_defaults_when_omitted() {
+        let (schema, recorder) = recording_schema();
+        let res = schema.execute(Request::new(r#"{ swapsBySeller(seller: "GABC") { hasNextPage } }"#)).await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        assert_eq!(*recorder.seen.lock().unwrap(), vec![DEFAULT_SWAP_PAGE_LIMIT]);
+    }
+
+    #[tokio::test]
+    async fn swap_list_limit_above_maximum_is_clamped_for_every_query() {
+        let (schema, recorder) = recording_schema();
+        for query in [
+            r#"{ swapsBySeller(seller: "GABC", limit: 1000000) { hasNextPage } }"#,
+            r#"{ swapsByBuyer(buyer: "GABC", limit: 1000000) { hasNextPage } }"#,
+            r#"{ swapsByIp(ipId: 1, limit: 1000000) { hasNextPage } }"#,
+        ] {
+            let res = schema.execute(Request::new(query)).await;
+            assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        }
+        assert_eq!(*recorder.seen.lock().unwrap(), vec![MAX_SWAP_PAGE_LIMIT; 3]);
+    }
+
+    #[tokio::test]
+    async fn swap_list_limit_at_maximum_is_passed_through() {
+        let (schema, recorder) = recording_schema();
+        let res = schema.execute(Request::new(r#"{ swapsByIp(ipId: 1, limit: 100) { hasNextPage } }"#)).await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        assert_eq!(*recorder.seen.lock().unwrap(), vec![100]);
+    }
+
+    #[tokio::test]
+    async fn swap_list_limit_zero_is_rejected_before_reaching_rpc() {
+        let (schema, recorder) = recording_schema();
+        let res = schema.execute(Request::new(r#"{ swapsBySeller(seller: "GABC", limit: 0) { hasNextPage } }"#)).await;
+        assert_eq!(res.errors.len(), 1);
+        assert!(res.errors[0].message.contains("at least 1"), "unexpected message: {}", res.errors[0].message);
+        assert!(recorder.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rpc_client_clamps_limit_at_the_boundary() {
+        let client = LiveSorobanRpcClient::from_env();
+        let err = futures::executor::block_on(client.get_swaps_by_buyer("GABC", 50_000, None))
+            .expect_err("live client is a stub and always errors");
+        assert!(err.contains("limit=100"), "limit was not clamped: {err}");
+        let err = futures::executor::block_on(client.get_swaps_by_ip(1, 0, None))
+            .expect_err("live client is a stub and always errors");
+        assert!(err.contains("limit=1"), "zero limit was not raised to 1: {err}");
+    }
+
     // ── Existing query tests ──────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1212,14 +1364,92 @@ mod tests {
         assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"swapsBySeller":{"swapIds":[],"hasNextPage":false,"cursor":null}}"#);
     }
 
+    /// Serves one swap and its evidence, for dispute-visibility tests (#1419).
+    struct EvidenceRpcClient {
+        swap: Option<SwapRecord>,
+        evidence: Vec<DisputeEvidence>,
+    }
+
+    #[async_trait::async_trait]
+    impl SorobanRpcClient for EvidenceRpcClient {
+        async fn get_ip_record(&self, _ip_id: u64) -> Result<Option<IpRecord>, String> { Ok(None) }
+        async fn get_ips_by_owner(&self, _owner: &str) -> Result<Vec<u64>, String> { Ok(vec![]) }
+        async fn get_swap_record(&self, swap_id: u64) -> Result<Option<SwapRecord>, String> {
+            Ok(self.swap.clone().filter(|swap| swap.swap_id == swap_id))
+        }
+        async fn get_swaps_by_seller(&self, _seller: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_buyer(&self, _buyer: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_ip(&self, _ip_id: u64, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_dispute_evidence(&self, _swap_id: u64) -> Result<Vec<DisputeEvidence>, String> {
+            Ok(self.evidence.clone())
+        }
+        async fn get_reputation(&self, _address: &str) -> Result<Option<Reputation>, String> { Ok(None) }
+    }
+
+    fn evidence_schema() -> AtomicIpSchema {
+        let swap = SwapRecord {
+            swap_id: 7,
+            ip_registry_id: "CREG".to_string(),
+            ip_id: 1,
+            seller: "GSELLER".to_string(),
+            buyer: "GBUYER".to_string(),
+            price: "100".to_string(),
+            token: "CTOKEN".to_string(),
+            status: SwapStatus::Disputed,
+            expiry: 0,
+            arbitrator: Some("GARBITRATOR".to_string()),
+        };
+        let evidence = vec![DisputeEvidence {
+            swap_id: 7,
+            submitter: "GBUYER".to_string(),
+            evidence_hash: "abcd".to_string(),
+            timestamp: 1,
+        }];
+        let client: Arc<dyn SorobanRpcClient> = Arc::new(EvidenceRpcClient { swap: Some(swap), evidence });
+        build_schema_with_context(client)
+    }
+
+    const EVIDENCE_QUERY: &str = "{ disputeEvidence(swapId: 7) { swapId submitter evidenceHash } }";
+
     #[tokio::test]
-    async fn test_graphql_dispute_evidence_returns_empty_list() {
-        let schema = build_schema();
-        let res = schema
-            .execute(Request::new("{ disputeEvidence(swapId: 1) { swapId submitter } }"))
-            .await;
-        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"disputeEvidence":[]}"#);
+    async fn dispute_evidence_requires_authentication() {
+        let res = evidence_schema().execute(Request::new(EVIDENCE_QUERY)).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, "authentication required");
+        assert!(res.data.to_string().contains("null"));
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_hidden_from_unrelated_caller() {
+        let req = Request::new(EVIDENCE_QUERY).data(CallerAddress("GSTRANGER".to_string()));
+        let res = evidence_schema().execute(req).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, DISPUTE_EVIDENCE_FORBIDDEN);
+        assert!(!res.data.to_string().contains("abcd"), "evidence leaked: {:?}", res.data);
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_visible_to_seller_buyer_and_arbitrator() {
+        for party in ["GSELLER", "GBUYER", "GARBITRATOR"] {
+            let req = Request::new(EVIDENCE_QUERY).data(CallerAddress(party.to_string()));
+            let res = evidence_schema().execute(req).await;
+            assert!(res.errors.is_empty(), "{party} rejected: {:?}", res.errors);
+            assert!(res.data.to_string().contains("abcd"), "{party} did not see evidence");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_for_unknown_swap_gets_the_same_refusal() {
+        let req = Request::new("{ disputeEvidence(swapId: 999) { swapId } }").data(CallerAddress("GSELLER".to_string()));
+        let res = evidence_schema().execute(req).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, DISPUTE_EVIDENCE_FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1281,11 +1511,21 @@ mod tests {
     #[tokio::test]
     async fn test_graphql_reputation_query() {
         let schema = build_schema();
-        let res = schema
-            .execute(Request::new(r#"{ reputation(address: "GABC123") { address totalSwaps completedSwaps } }"#))
-            .await;
+        let req = Request::new(r#"{ reputation(address: "GABC123") { address totalSwaps completedSwaps } }"#)
+            .data(CallerAddress("GABC123".to_string()));
+        let res = schema.execute(req).await;
         assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
         assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"reputation":null}"#);
+    }
+
+    #[tokio::test]
+    async fn reputation_requires_authentication() {
+        let schema = build_schema();
+        let res = schema
+            .execute(Request::new(r#"{ reputation(address: "GABC123") { address } }"#))
+            .await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, "authentication required");
     }
 
     #[tokio::test]
