@@ -261,11 +261,18 @@ async fn openapi_handler() -> axum::Json<serde_json::Value> {
 }
 
 /// GraphQL query/mutation endpoint (HTTP POST).
+/// Caller identity comes from `auth::optional_auth` (#1419): anonymous requests
+/// carry no `CallerAddress`, and resolvers that need one reject them.
 async fn graphql_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
+    caller: Option<axum::Extension<auth::AuthExtension>>,
     req: GraphQLRequest,
 ) -> GraphQLResponse {
-    state.schema.execute(req.into_inner()).await.into()
+    let mut request = req.into_inner();
+    if let Some(axum::Extension(auth::AuthExtension(claims))) = caller {
+        request = request.data(graphql::CallerAddress(claims.address));
+    }
+    state.schema.execute(request).await.into()
 }
 
 /// Middleware: reject POST/PUT/PATCH requests whose body is non-empty but lacks
@@ -619,7 +626,7 @@ fn build_app() -> Router {
     let signed = middleware::from_fn(request_signing::verify_request_signature);
     let app = Router::<AppState>::new()
         .merge(public_read_routes)
-        .route("/graphql", post(graphql_handler))
+        .route("/graphql", post(graphql_handler).layer(middleware::from_fn(auth::optional_auth)))
         .route("/graphql/ws", get(graphql_ws_handler))
         .route("/ws", get(ws_handler))
         .route("/events", get(events_handler))
@@ -637,7 +644,7 @@ fn build_app() -> Router {
         .route("/v1/auth/recovery/verify-question", post(account_recovery::verify_security_question))
         // #1309: GDPR/CCPA erasure. Signed, and bound to the erased user in the handler.
         .route("/users/{user_id}", axum::routing::delete(user_data::delete_user_handler).layer(signed.clone()))
-        .route("/v1/graphql", post(graphql_handler))
+        .route("/v1/graphql", post(graphql_handler).layer(middleware::from_fn(auth::optional_auth)))
         .route("/v1/ip/commit", post(handlers::commit_ip).layer(signed.clone()))
         .route("/v1/ip/transfer", post(handlers::transfer_ip).layer(signed.clone()))
         .route("/v1/ip/verify", post(handlers::verify_commitment))

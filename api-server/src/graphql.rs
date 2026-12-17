@@ -403,6 +403,27 @@ fn get_rpc_client(ctx: &Context<'_>) -> Result<Arc<dyn SorobanRpcClient>, async_
         .map_err(|_| async_graphql::Error::new("GraphQL RPC client is not configured"))
 }
 
+/// Address of the authenticated caller, attached to the request by the HTTP
+/// layer when a valid bearer token is presented (#1419). Absent for anonymous
+/// requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerAddress(pub String);
+
+/// Message returned for every caller who may not read a swap's dispute
+/// evidence. Unknown swaps get the same message, so the response does not
+/// reveal whether a swap exists (#1419).
+pub const DISPUTE_EVIDENCE_FORBIDDEN: &str =
+    "dispute evidence is only visible to the swap's seller, buyer or arbitrator";
+
+/// Whether `caller` is a party to `swap`: its seller, its buyer, or its arbitrator (#1419).
+pub fn is_swap_party(swap: &SwapRecord, caller: &str) -> bool {
+    swap.seller == caller || swap.buyer == caller || swap.arbitrator.as_deref() == Some(caller)
+}
+
+fn caller_address(ctx: &Context<'_>) -> Option<String> {
+    ctx.data_opt::<CallerAddress>().map(|caller| caller.0.clone())
+}
+
 fn get_broadcaster(ctx: &Context<'_>) -> Arc<SubscriptionBroadcaster> {
     ctx.data::<Arc<SubscriptionBroadcaster>>()
         .cloned()
@@ -439,6 +460,7 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
         in_soroban_rpc_span("get_swaps_by_seller", || rpc_client.get_swaps_by_seller(&seller, limit, cursor))
             .await
@@ -453,6 +475,7 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
         in_soroban_rpc_span("get_swaps_by_buyer", || rpc_client.get_swaps_by_buyer(&buyer, limit, cursor))
             .await
@@ -460,7 +483,6 @@ impl QueryRoot {
     }
 
     /// List all swap IDs ever created for a given IP.
-        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
     async fn swaps_by_ip(
         &self,
         ctx: &Context<'_>,
@@ -468,29 +490,46 @@ impl QueryRoot {
         limit: Option<u64>,
         cursor: Option<String>,
     ) -> Result<SwapConnection, async_graphql::Error> {
+        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
         let rpc_client = get_rpc_client(ctx)?;
         in_soroban_rpc_span("get_swaps_by_ip", || rpc_client.get_swaps_by_ip(ip_id, limit, cursor))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
 
-    /// Retrieve all dispute evidence hashes for a swap.
-        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
+    /// Retrieve dispute evidence hashes for a swap. Requires authentication, and
+    /// the caller must be the swap's seller, buyer or arbitrator (#1419).
     async fn dispute_evidence(&self, ctx: &Context<'_>, swap_id: u64) -> Result<Vec<DisputeEvidence>, async_graphql::Error> {
+        let Some(caller) = caller_address(ctx) else {
+            return Err(async_graphql::Error::new("authentication required"));
+        };
         let rpc_client = get_rpc_client(ctx)?;
+        let swap = in_soroban_rpc_span("get_swap_record", || rpc_client.get_swap_record(swap_id))
+            .await
+            .map_err(|e| async_graphql::Error::new(e))?;
+        match swap {
+            Some(swap) if is_swap_party(&swap, &caller) => {}
+            _ => return Err(async_graphql::Error::new(DISPUTE_EVIDENCE_FORBIDDEN)),
+        }
         in_soroban_rpc_span("get_dispute_evidence", || rpc_client.get_dispute_evidence(swap_id))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
 
-    /// Get reputation information for a user.
+    /// Get reputation information for an address.
+    ///
+    /// Policy (#1419): reputation is visible only to authenticated callers. Any
+    /// authenticated caller may read any address, because a buyer needs a
+    /// seller's record before accepting a swap. Anonymous callers get an error.
     async fn reputation(&self, ctx: &Context<'_>, address: String) -> Result<Option<Reputation>, async_graphql::Error> {
+        if caller_address(ctx).is_none() {
+            return Err(async_graphql::Error::new("authentication required"));
+        }
         let rpc_client = get_rpc_client(ctx)?;
         in_soroban_rpc_span("get_reputation", || rpc_client.get_reputation(&address))
             .await
             .map_err(|e| async_graphql::Error::new(e))
     }
-        let limit = normalize_swap_page_limit(limit).map_err(async_graphql::Error::new)?;
 }
 
 // ── Subscription Root ─────────────────────────────────────────────────────────
@@ -1212,45 +1251,6 @@ mod tests {
     use futures::StreamExt;
     use tokio_stream::wrappers::BroadcastStream;
 
-    // ── Existing query tests ──────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_graphql_ip_query_returns_null_for_unknown() {
-        let schema = build_schema();
-        let res = schema.execute(Request::new("{ ip(ipId: 999) { ipId owner } }")).await;
-        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"ip":null}"#);
-    }
-
-    #[tokio::test]
-    async fn test_graphql_swap_query_returns_null_for_unknown() {
-        let schema = build_schema();
-        let res = schema.execute(Request::new("{ swap(swapId: 1) { swapId status } }")).await;
-        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"swap":null}"#);
-    }
-
-    #[tokio::test]
-    async fn test_graphql_swaps_by_seller_returns_empty_list() {
-        let schema = build_schema();
-        let res = schema
-            .execute(Request::new(r#"{ swapsBySeller(seller: "GABC") { swapIds hasNextPage cursor } }"#))
-            .await;
-        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"swapsBySeller":{"swapIds":[],"hasNextPage":false,"cursor":null}}"#);
-    }
-
-    #[tokio::test]
-    async fn test_graphql_dispute_evidence_returns_empty_list() {
-        let schema = build_schema();
-        let res = schema
-            .execute(Request::new("{ disputeEvidence(swapId: 1) { swapId submitter } }"))
-            .await;
-        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
-        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"disputeEvidence":[]}"#);
-    }
-
-    #[tokio::test]
     // ── Swap page-size limits (#1418) ─────────────────────────────────────────
 
     /// Records every `limit` the swap list methods receive.
@@ -1336,6 +1336,123 @@ mod tests {
         assert!(err.contains("limit=1"), "zero limit was not raised to 1: {err}");
     }
 
+    // ── Existing query tests ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_graphql_ip_query_returns_null_for_unknown() {
+        let schema = build_schema();
+        let res = schema.execute(Request::new("{ ip(ipId: 999) { ipId owner } }")).await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"ip":null}"#);
+    }
+
+    #[tokio::test]
+    async fn test_graphql_swap_query_returns_null_for_unknown() {
+        let schema = build_schema();
+        let res = schema.execute(Request::new("{ swap(swapId: 1) { swapId status } }")).await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"swap":null}"#);
+    }
+
+    #[tokio::test]
+    async fn test_graphql_swaps_by_seller_returns_empty_list() {
+        let schema = build_schema();
+        let res = schema
+            .execute(Request::new(r#"{ swapsBySeller(seller: "GABC") { swapIds hasNextPage cursor } }"#))
+            .await;
+        assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+        assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"swapsBySeller":{"swapIds":[],"hasNextPage":false,"cursor":null}}"#);
+    }
+
+    /// Serves one swap and its evidence, for dispute-visibility tests (#1419).
+    struct EvidenceRpcClient {
+        swap: Option<SwapRecord>,
+        evidence: Vec<DisputeEvidence>,
+    }
+
+    #[async_trait::async_trait]
+    impl SorobanRpcClient for EvidenceRpcClient {
+        async fn get_ip_record(&self, _ip_id: u64) -> Result<Option<IpRecord>, String> { Ok(None) }
+        async fn get_ips_by_owner(&self, _owner: &str) -> Result<Vec<u64>, String> { Ok(vec![]) }
+        async fn get_swap_record(&self, swap_id: u64) -> Result<Option<SwapRecord>, String> {
+            Ok(self.swap.clone().filter(|swap| swap.swap_id == swap_id))
+        }
+        async fn get_swaps_by_seller(&self, _seller: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_buyer(&self, _buyer: &str, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_swaps_by_ip(&self, _ip_id: u64, _limit: u64, _cursor: Option<String>) -> Result<SwapConnection, String> {
+            Ok(SwapConnection { swap_ids: vec![], has_next_page: false, cursor: None })
+        }
+        async fn get_dispute_evidence(&self, _swap_id: u64) -> Result<Vec<DisputeEvidence>, String> {
+            Ok(self.evidence.clone())
+        }
+        async fn get_reputation(&self, _address: &str) -> Result<Option<Reputation>, String> { Ok(None) }
+    }
+
+    fn evidence_schema() -> AtomicIpSchema {
+        let swap = SwapRecord {
+            swap_id: 7,
+            ip_registry_id: "CREG".to_string(),
+            ip_id: 1,
+            seller: "GSELLER".to_string(),
+            buyer: "GBUYER".to_string(),
+            price: "100".to_string(),
+            token: "CTOKEN".to_string(),
+            status: SwapStatus::Disputed,
+            expiry: 0,
+            arbitrator: Some("GARBITRATOR".to_string()),
+        };
+        let evidence = vec![DisputeEvidence {
+            swap_id: 7,
+            submitter: "GBUYER".to_string(),
+            evidence_hash: "abcd".to_string(),
+            timestamp: 1,
+        }];
+        let client: Arc<dyn SorobanRpcClient> = Arc::new(EvidenceRpcClient { swap: Some(swap), evidence });
+        build_schema_with_context(client)
+    }
+
+    const EVIDENCE_QUERY: &str = "{ disputeEvidence(swapId: 7) { swapId submitter evidenceHash } }";
+
+    #[tokio::test]
+    async fn dispute_evidence_requires_authentication() {
+        let res = evidence_schema().execute(Request::new(EVIDENCE_QUERY)).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, "authentication required");
+        assert!(res.data.to_string().contains("null"));
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_hidden_from_unrelated_caller() {
+        let req = Request::new(EVIDENCE_QUERY).data(CallerAddress("GSTRANGER".to_string()));
+        let res = evidence_schema().execute(req).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, DISPUTE_EVIDENCE_FORBIDDEN);
+        assert!(!res.data.to_string().contains("abcd"), "evidence leaked: {:?}", res.data);
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_visible_to_seller_buyer_and_arbitrator() {
+        for party in ["GSELLER", "GBUYER", "GARBITRATOR"] {
+            let req = Request::new(EVIDENCE_QUERY).data(CallerAddress(party.to_string()));
+            let res = evidence_schema().execute(req).await;
+            assert!(res.errors.is_empty(), "{party} rejected: {:?}", res.errors);
+            assert!(res.data.to_string().contains("abcd"), "{party} did not see evidence");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispute_evidence_for_unknown_swap_gets_the_same_refusal() {
+        let req = Request::new("{ disputeEvidence(swapId: 999) { swapId } }").data(CallerAddress("GSELLER".to_string()));
+        let res = evidence_schema().execute(req).await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, DISPUTE_EVIDENCE_FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn test_graphql_query_uses_injected_rpc_client() {
         let rpc_client: Arc<dyn SorobanRpcClient> = Arc::new(TestRpcClient {
             ip_record: Some(IpRecord {
@@ -1394,11 +1511,21 @@ mod tests {
     #[tokio::test]
     async fn test_graphql_reputation_query() {
         let schema = build_schema();
-        let res = schema
-            .execute(Request::new(r#"{ reputation(address: "GABC123") { address totalSwaps completedSwaps } }"#))
-            .await;
+        let req = Request::new(r#"{ reputation(address: "GABC123") { address totalSwaps completedSwaps } }"#)
+            .data(CallerAddress("GABC123".to_string()));
+        let res = schema.execute(req).await;
         assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
         assert_eq!(serde_json::to_string(&res.data).unwrap(), r#"{"reputation":null}"#);
+    }
+
+    #[tokio::test]
+    async fn reputation_requires_authentication() {
+        let schema = build_schema();
+        let res = schema
+            .execute(Request::new(r#"{ reputation(address: "GABC123") { address } }"#))
+            .await;
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].message, "authentication required");
     }
 
     #[tokio::test]
