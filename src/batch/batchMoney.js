@@ -16,8 +16,9 @@
  * @returns {number}      the same value
  */
 function assertMinorUnits(value, label) {
-  if (!Number.isSafeInteger(value) || value < 0)
+  if (!Number.isSafeInteger(value) || value < 0) {
     throw new RangeError(`${label} must be a non-negative integer in minor units.`);
+  }
   return value;
 }
 
@@ -35,8 +36,9 @@ function sumMinorUnits(values, label) {
   for (const value of values) {
     assertMinorUnits(value, label);
     total += value;
-    if (!Number.isSafeInteger(total))
+    if (!Number.isSafeInteger(total)) {
       throw new RangeError(`${label} total exceeds the safe integer range.`);
+    }
   }
   return total;
 }
@@ -56,5 +58,5 @@ function floorDivExact(numerator, denominator) {
 module.exports = {
   assertMinorUnits,
   sumMinorUnits,
-  floorDivExact,
+  floorDivExact
 };

@@ -184,8 +184,40 @@ describe("applyBatchPriceAdjustment", () => {
     expect(applyBatchPriceAdjustment(swaps, -50)[0].adjustedPrice).toBe(101);
   });
 
-  test("does not reduce a markdown below one", () => {
-    expect(applyBatchPriceAdjustment([{ swapId: "a", basePrice: 1 }], -BPS_DENOM)[0].adjustedPrice).toBe(1);
+  test("rejects a markdown that would reduce a price below the floor instead of clamping", () => {
+    expect(() => applyBatchPriceAdjustment([{ swapId: "a", basePrice: 1 }], -BPS_DENOM))
+      .toThrow(/below minimum 1/);
+    expect(() => applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], -BPS_DENOM))
+      .toThrow(RangeError);
+  });
+
+  test("accepts a markdown that leaves the price exactly at the floor", () => {
+    // 100 - floor(100 * 9999 / 10000) = 100 - 99 = 1
+    expect(applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], -9_999)[0].adjustedPrice).toBe(1);
+  });
+
+  test.each([NaN, Infinity, -Infinity])("rejects non-finite adjustment %p", (bps) => {
+    expect(() => applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], bps)).toThrow(TypeError);
+  });
+
+  test.each(["50", null, undefined])("rejects non-numeric adjustment %p", (bps) => {
+    expect(() => applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], bps)).toThrow(TypeError);
+  });
+
+  test.each([BPS_DENOM + 1, -BPS_DENOM - 1, 1e12, -1e12])("rejects out-of-range adjustment %p", (bps) => {
+    expect(() => applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], bps)).toThrow(RangeError);
+  });
+
+  test("accepts a markup at the +100% boundary", () => {
+    expect(applyBatchPriceAdjustment([{ swapId: "a", basePrice: 100 }], BPS_DENOM)[0].adjustedPrice).toBe(200);
+  });
+
+  test("an extreme markdown on a mixed batch reports the first entry that cannot be priced", () => {
+    const swaps = [
+      { swapId: "tiny", basePrice: 1 },
+      { swapId: "large", basePrice: 1_000_000 },
+    ];
+    expect(() => applyBatchPriceAdjustment(swaps, -BPS_DENOM)).toThrow(/index 0/);
   });
 });
 

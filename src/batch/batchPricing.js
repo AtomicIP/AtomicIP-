@@ -16,8 +16,9 @@
 
 const { assertMinorUnits, sumMinorUnits, floorDivExact } = require("./batchMoney");
 
-const BPS_DENOM      = 10_000;
-const MAX_BATCH_SIZE = 100;
+const BPS_DENOM         = 10_000;
+const MAX_BATCH_SIZE    = 100;
+const MIN_ADJUSTED_PRICE = 1; // minor units; markdowns may not go below this
 
 // ── Default pricing tiers (discount in BPS off base price) ───────────────────
 const DEFAULT_VOLUME_TIERS = [
@@ -44,9 +45,12 @@ function validateSwapPriceEntry(entry, index) {
  * "not provided") or a positive integer in minor units. Anything else is rejected.
  */
 function isProvidedPrice(value, label) {
-  if (typeof value !== "number" || value <= 0) return false;
-  if (!Number.isSafeInteger(value))
+  if (typeof value !== "number" || value <= 0) {
+    return false;
+  }
+  if (!Number.isSafeInteger(value)) {
     throw new RangeError(`${label} must be a positive integer in minor units.`);
+  }
   return true;
 }
 
@@ -84,8 +88,9 @@ function resolveVolumeTierDiscount(count, tiers = DEFAULT_VOLUME_TIERS) {
 function applyDiscount(price, discountBps) {
   assertMinorUnits(price, "price");
   const product = price * discountBps;
-  if (!Number.isSafeInteger(product))
+  if (!Number.isSafeInteger(product)) {
     throw new RangeError("price * discountBps exceeds the safe integer range.");
+  }
   return price - floorDivExact(product, BPS_DENOM);
 }
 
@@ -204,22 +209,43 @@ function calculateBatchPrices(swaps, options = {}) {
 /**
  * Apply a flat percentage markup/markdown to all prices in a batch.
  *
+ * `adjustmentBps` must be a finite number within [-BPS_DENOM, BPS_DENOM],
+ * i.e. between -100% and +100%. A markdown that would take a price below
+ * MIN_ADJUSTED_PRICE (1 minor unit) is rejected with RangeError rather than
+ * clamped, so no swap is silently repriced to a value the caller did not ask for.
+ *
  * @param {Array<{ swapId, basePrice }>} swaps
- * @param {number} adjustmentBps  - positive = markup, negative = markdown
+ * @param {number} adjustmentBps  - positive = markup, negative = markdown; finite, in [-10000, 10000]
  * @returns {Array<{ swapId, basePrice, adjustedPrice, adjustmentBps }>}
  */
 function applyBatchPriceAdjustment(swaps, adjustmentBps) {
   if (!Array.isArray(swaps) || swaps.length === 0)
     throw new TypeError("swaps must be a non-empty array.");
-  if (typeof adjustmentBps !== "number")
-    throw new TypeError("adjustmentBps must be a number.");
+  if (typeof adjustmentBps !== "number" || !Number.isFinite(adjustmentBps))
+    throw new TypeError("adjustmentBps must be a finite number.");
+  if (adjustmentBps < -BPS_DENOM || adjustmentBps > BPS_DENOM)
+    throw new RangeError(
+      `adjustmentBps must be between -${BPS_DENOM} and ${BPS_DENOM} inclusive.`
+    );
 
   return swaps.map((swap, i) => {
     validateSwapPriceEntry(swap, i);
-    const delta         = Math.floor((swap.basePrice * Math.abs(adjustmentBps)) / BPS_DENOM);
-    const adjustedPrice = adjustmentBps >= 0
-      ? swap.basePrice + delta
-      : Math.max(1, swap.basePrice - delta);
+    const delta = floorDivExact(swap.basePrice * Math.abs(adjustmentBps), BPS_DENOM);
+    if (adjustmentBps >= 0) {
+      return {
+        swapId: swap.swapId,
+        basePrice: swap.basePrice,
+        adjustedPrice: swap.basePrice + delta,
+        adjustmentBps
+      };
+    }
+
+    const adjustedPrice = swap.basePrice - delta;
+    if (adjustedPrice < MIN_ADJUSTED_PRICE) {
+      throw new RangeError(
+        `Entry at index ${i}: markdown of ${adjustmentBps} bps would reduce price ${swap.basePrice} below minimum ${MIN_ADJUSTED_PRICE}.`
+      );
+    }
     return { swapId: swap.swapId, basePrice: swap.basePrice, adjustedPrice, adjustmentBps };
   });
 }
