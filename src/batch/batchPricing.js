@@ -51,11 +51,15 @@ function validatePriceBounds(price, floor, ceiling, swapId) {
  * @returns {number} discountBps
  */
 function resolveVolumeTierDiscount(count, tiers = DEFAULT_VOLUME_TIERS) {
-  let discountBps = 0;
+  // Pick the reached tier with the highest minCount. The table may be in any
+  // order, so it is not assumed to be sorted (#1440).
+  let best = null;
   for (const tier of tiers) {
-    if (count >= tier.minCount) discountBps = tier.discountBps;
+    if (count >= tier.minCount && (best === null || tier.minCount > best.minCount)) {
+      best = tier;
+    }
   }
-  return discountBps;
+  return best === null ? 0 : best.discountBps;
 }
 
 /**
