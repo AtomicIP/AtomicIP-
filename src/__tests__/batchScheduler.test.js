@@ -1,6 +1,7 @@
 const {
   BatchScheduler,
   SCHEDULED,
+  RUNNING,
   COMPLETED,
   CANCELLED
 } = require('../batch/batchScheduler');
@@ -47,5 +48,52 @@ describe('BatchScheduler', () => {
     const [result] = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'));
     expect(result.status).toBe('FAILED');
     expect(result.error).toBe('worker unavailable');
+  });
+
+  test('runs each due batch once when runDue calls overlap (#1427)', async () => {
+    const scheduler = new BatchScheduler();
+    const executorA = jest.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return 'a';
+    });
+    const executorB = jest.fn(async () => 'b');
+    const at = new Date('2026-01-01T00:00:00Z');
+    scheduler.schedule({ batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] }, at, executorA);
+    scheduler.schedule({ batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] }, at, executorB);
+
+    const now = new Date('2026-01-01T00:00:01Z');
+    const [first, second] = await Promise.all([scheduler.runDue(now), scheduler.runDue(now)]);
+
+    expect(executorA).toHaveBeenCalledTimes(1);
+    expect(executorB).toHaveBeenCalledTimes(1);
+    expect(first.map((r) => r.batchId)).toEqual(['batch-a', 'batch-b']);
+    expect(second).toEqual([]);
+    expect(scheduler.getStatus('batch-a').status).toBe(COMPLETED);
+    expect(scheduler.getStatus('batch-b').status).toBe(COMPLETED);
+  });
+
+  test('marks due batches RUNNING before the first executor settles', async () => {
+    const scheduler = new BatchScheduler();
+    let releaseFirst;
+    scheduler.schedule(
+      { batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] },
+      new Date('2026-01-01T00:00:00Z'),
+      () => new Promise((resolve) => { releaseFirst = resolve; })
+    );
+    scheduler.schedule(
+      { batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] },
+      new Date('2026-01-01T00:00:00Z'),
+      jest.fn()
+    );
+
+    const now = new Date('2026-01-01T00:00:01Z');
+    const running = scheduler.runDue(now);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(scheduler.getStatus('batch-b').status).toBe(RUNNING);
+    expect(scheduler.cancel.bind(scheduler, 'batch-b')).toThrow(/cannot be cancelled/);
+
+    releaseFirst('done');
+    await running;
   });
 });

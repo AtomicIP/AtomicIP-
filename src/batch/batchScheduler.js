@@ -26,6 +26,7 @@ function validateOperation(operation) {
 class BatchScheduler {
   constructor() {
     this.operations = new Map();
+    this.runQueue = Promise.resolve();
   }
 
   schedule(operation, executeAt, executor) {
@@ -66,7 +67,21 @@ class BatchScheduler {
     return this.getStatus(batchId);
   }
 
-  async runDue(now = new Date()) {
+  /**
+   * Run every SCHEDULED operation that is due at `now`.
+   *
+   * Overlapping calls are serialised: a second call waits for the first to
+   * finish, so it only ever sees operations the first call has not claimed.
+   * Each due record is marked RUNNING synchronously, before any executor is
+   * awaited, so no record can be selected twice.
+   */
+  runDue(now = new Date()) {
+    const run = this.runQueue.then(() => this._runDueExclusive(now));
+    this.runQueue = run.catch(() => {});
+    return run;
+  }
+
+  async _runDueExclusive(now) {
     if (!(now instanceof Date) || Number.isNaN(now.getTime()))
     {throw new TypeError('now must be a valid Date.');}
 
@@ -74,10 +89,13 @@ class BatchScheduler {
       .filter((record) => record.status === SCHEDULED && new Date(record.executeAt) <= now)
       .sort((a, b) => a.executeAt.localeCompare(b.executeAt));
 
-    const results = [];
     for (const record of due) {
       record.status = RUNNING;
       record.startedAt = now.toISOString();
+    }
+
+    const results = [];
+    for (const record of due) {
       try {
         record.result = await record.executor(record.operations);
         record.status = COMPLETED;
