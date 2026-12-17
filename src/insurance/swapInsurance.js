@@ -225,6 +225,14 @@ function fileClaim(policy, claim) {
 const DISPUTE_RESOLVED_STATE = "RESOLVED";
 
 /**
+ * Swap IDs may arrive as strings (on-chain, JSON) or numbers (internal
+ * registries). Normalise to a string so the two sides always compare equal.
+ */
+function normaliseSwapId(swapId) {
+  return swapId === undefined || swapId === null ? swapId : String(swapId);
+}
+
+/**
  * Determine whether a resolved swap dispute should trigger an automatic
  * insurance payout for the insured buyer, and if so, file (and adjudicate)
  * the resulting claim against the policy.
@@ -245,7 +253,7 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
   if (!policy || policy.status !== "ACTIVE")
     return { triggered: false, reason: "Policy is not active." };
 
-  if (!disputeResolution || disputeResolution.swapId !== policy.swapId)
+  if (!disputeResolution || normaliseSwapId(disputeResolution.swapId) !== normaliseSwapId(policy.swapId))
     return { triggered: false, reason: "Dispute resolution does not concern this policy's swap." };
 
   if (disputeResolution.newState !== DISPUTE_RESOLVED_STATE)
@@ -286,14 +294,15 @@ function processDisputeResolutions(policies, disputeResolutions, options = {}) {
   if (!Array.isArray(policies)) throw new TypeError("policies must be an array.");
   if (!Array.isArray(disputeResolutions)) throw new TypeError("disputeResolutions must be an array.");
 
-  const policyBySwapId = new Map(policies.map((p) => [p.swapId, p]));
+  const policyBySwapId = new Map(policies.map((p) => [normaliseSwapId(p.swapId), p]));
 
   return disputeResolutions.map((resolution) => {
-    const policy = policyBySwapId.get(resolution.swapId);
+    const swapId = normaliseSwapId(resolution.swapId);
+    const policy = policyBySwapId.get(swapId);
     if (!policy)
-      return { swapId: resolution.swapId, triggered: false, reason: "No insurance policy found for this swap." };
+      return { swapId, triggered: false, reason: "No insurance policy found for this swap." };
 
-    return { swapId: resolution.swapId, ...evaluateDisputePayout(policy, resolution, options) };
+    return { swapId, ...evaluateDisputePayout(policy, resolution, options) };
   });
 }
 

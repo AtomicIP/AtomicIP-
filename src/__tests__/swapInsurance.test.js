@@ -265,4 +265,24 @@ describe("processDisputeResolutions", () => {
     expect(outcomes[0].triggered).toBe(false);
     expect(outcomes[0].reason).toMatch(/no insurance policy found/i);
   });
+
+  test("matches swap IDs across string and numeric types (#1426)", () => {
+    const numericPolicy = issuePolicy({ swapId: 42, policyType: POLICY_TYPES.STANDARD, swapValue: 4_000, buyerId: "b1" });
+    const resolution = {
+      swapId: "42",
+      newState: "RESOLVED",
+      resolutionType: RESOLUTION_TYPES.RELEASE,
+      initiatorAmount: 0,
+      counterpartyAmount: 4_000,
+    };
+
+    const [outcome] = processDisputeResolutions([numericPolicy], [resolution]);
+    expect(outcome.swapId).toBe("42");
+    expect(outcome.triggered).toBe(true);
+    expect(outcome.shortfall).toBe(4_000);
+
+    const direct = evaluateDisputePayout(numericPolicy, resolution);
+    expect(direct.triggered).toBe(true);
+    expect(direct.reason).toBeUndefined();
+  });
 });
