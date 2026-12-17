@@ -10,7 +10,7 @@
  *  - Distribution ledger tracks pending and paid royalties
  */
 
-const { computeRoyaltyPayouts, BPS_DENOM: CANONICAL_BPS_DENOM, MAX_ROYALTY_RATE_BPS: CANONICAL_MAX_RATE_BPS } = require("./royaltyCalculation");
+const { computeRoyaltyPayouts, resolveBeneficiaryId, BPS_DENOM: CANONICAL_BPS_DENOM, MAX_ROYALTY_RATE_BPS: CANONICAL_MAX_RATE_BPS } = require("./royaltyCalculation");
 
 const MAX_ROYALTY_RATE_BPS = CANONICAL_MAX_RATE_BPS;
 const BPS_DENOM = CANONICAL_BPS_DENOM;
@@ -27,6 +27,8 @@ function validateRoyaltyConfig(config) {
     throw new TypeError("beneficiaries must be a non-empty array.");
   if (config.beneficiaries.length > MAX_BENEFICIARIES)
     throw new RangeError(`Maximum ${MAX_BENEFICIARIES} beneficiaries per asset.`);
+
+  config.beneficiaries.forEach((b, i) => resolveBeneficiaryId(b, i));
 
   const totalShare = config.beneficiaries.reduce((s, b) => s + (b.shareBps ?? 0), 0);
   if (totalShare !== BPS_DENOM)

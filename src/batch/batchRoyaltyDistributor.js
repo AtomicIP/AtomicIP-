@@ -8,7 +8,7 @@
  * so a single payout pass can settle all obligations.
  */
 
-const { computeRoyaltyPayouts, BPS_DENOM: CANONICAL_BPS_DENOM } = require("../royalty/royaltyCalculation");
+const { computeRoyaltyPayouts, resolveBeneficiaryId, BPS_DENOM: CANONICAL_BPS_DENOM } = require("../royalty/royaltyCalculation");
 
 const MAX_ROYALTY_RATE_BPS = 3000; // 30% ceiling
 const BPS_DENOM = CANONICAL_BPS_DENOM;
@@ -26,6 +26,14 @@ function validateRoyaltyConfig(config, index) {
     throw new TypeError(`Swap at index ${index}: beneficiaries must be a non-empty array.`);
   if (config.beneficiaries.length > MAX_BENEFICIARIES)
     throw new RangeError(`Swap at index ${index}: max ${MAX_BENEFICIARIES} beneficiaries.`);
+
+  config.beneficiaries.forEach((b, i) => {
+    try {
+      resolveBeneficiaryId(b, i);
+    } catch (err) {
+      throw new TypeError(`Swap at index ${index}: ${err.message}`);
+    }
+  });
 
   const totalShare = config.beneficiaries.reduce((s, b) => s + (b.shareBps ?? 0), 0);
   if (totalShare !== BPS_DENOM)
