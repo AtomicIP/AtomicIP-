@@ -59,6 +59,20 @@ function createRefundRecord({
   };
 }
 
+// COMPLETED is terminal. FAILED may be retried by returning to PENDING.
+const ALLOWED_REFUND_TRANSITIONS = Object.freeze({
+  [REFUND_STATUSES.PENDING]: [
+    REFUND_STATUSES.PROCESSING,
+    REFUND_STATUSES.FAILED
+  ],
+  [REFUND_STATUSES.PROCESSING]: [
+    REFUND_STATUSES.COMPLETED,
+    REFUND_STATUSES.FAILED
+  ],
+  [REFUND_STATUSES.FAILED]: [REFUND_STATUSES.PENDING],
+  [REFUND_STATUSES.COMPLETED]: []
+});
+
 function updateRefundStatus(refund, status, options = {}) {
   if (!refund || typeof refund !== 'object') {
     throw new TypeError('refund must be an object.');
@@ -66,8 +80,24 @@ function updateRefundStatus(refund, status, options = {}) {
   if (!Object.values(REFUND_STATUSES).includes(status)) {
     throw new TypeError(`Invalid refund status '${status}'.`);
   }
+  const allowed = ALLOWED_REFUND_TRANSITIONS[refund.status];
+  if (!allowed) {
+    throw new TypeError(`Unknown refund status '${refund.status}'.`);
+  }
+  if (!allowed.includes(status)) {
+    throw new Error(
+      `Invalid refund transition from ${refund.status} to ${status}.`
+    );
+  }
   if (status === REFUND_STATUSES.FAILED && !options.reason) {
     throw new TypeError('A failure reason is required.');
+  }
+  if (
+    status === REFUND_STATUSES.COMPLETED &&
+    (typeof options.transactionId !== 'string' ||
+      options.transactionId.trim() === '')
+  ) {
+    throw new TypeError('A transactionId is required to complete a refund.');
   }
 
   const now = options.now ?? Date.now();

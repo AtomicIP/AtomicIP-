@@ -94,6 +94,80 @@ describe('refund tracking', () => {
     ).toBe('swap-6');
   });
 
+  test('rejects completion without a transaction ID', () => {
+    const processing = updateRefundStatus(
+      createRefundRecord({ swapId: 'swap-8', amount: 5, policy: 'FULL' }),
+      REFUND_STATUSES.PROCESSING
+    );
+
+    expect(() =>
+      updateRefundStatus(processing, REFUND_STATUSES.COMPLETED)
+    ).toThrow(/transactionId/);
+    expect(() =>
+      updateRefundStatus(processing, REFUND_STATUSES.COMPLETED, {
+        transactionId: '  '
+      })
+    ).toThrow(/transactionId/);
+  });
+
+  test('keeps COMPLETED terminal and blocks FAILED from completing', () => {
+    const args = { swapId: 'swap-9', amount: 5, policy: 'FULL' };
+    const pending = createRefundRecord(args);
+    const processing = updateRefundStatus(pending, REFUND_STATUSES.PROCESSING);
+    const completed = updateRefundStatus(
+      processing,
+      REFUND_STATUSES.COMPLETED,
+      { transactionId: 'tx-2' }
+    );
+    const failed = updateRefundStatus(processing, REFUND_STATUSES.FAILED, {
+      reason: 'rejected'
+    });
+
+    expect(() =>
+      updateRefundStatus(completed, REFUND_STATUSES.PENDING)
+    ).toThrow(/Invalid refund transition/);
+    expect(() =>
+      updateRefundStatus(completed, REFUND_STATUSES.PROCESSING)
+    ).toThrow(/Invalid refund transition/);
+    expect(() =>
+      updateRefundStatus(completed, REFUND_STATUSES.FAILED, { reason: 'x' })
+    ).toThrow(/Invalid refund transition/);
+    expect(() =>
+      updateRefundStatus(failed, REFUND_STATUSES.COMPLETED, {
+        transactionId: 'tx-3'
+      })
+    ).toThrow(/Invalid refund transition/);
+  });
+
+  test('rejects skipping states and same-state updates', () => {
+    const pending = createRefundRecord({
+      swapId: 'swap-10',
+      amount: 5,
+      policy: 'FULL'
+    });
+
+    expect(() =>
+      updateRefundStatus(pending, REFUND_STATUSES.COMPLETED, {
+        transactionId: 'tx-4'
+      })
+    ).toThrow(/Invalid refund transition/);
+    expect(() => updateRefundStatus(pending, REFUND_STATUSES.PENDING)).toThrow(
+      /Invalid refund transition/
+    );
+  });
+
+  test('allows a failed refund to be retried', () => {
+    const failed = updateRefundStatus(
+      createRefundRecord({ swapId: 'swap-11', amount: 5, policy: 'FULL' }),
+      REFUND_STATUSES.FAILED,
+      { reason: 'timeout' }
+    );
+
+    expect(updateRefundStatus(failed, REFUND_STATUSES.PENDING).status).toBe(
+      REFUND_STATUSES.PENDING
+    );
+  });
+
   test('requires a reason for failed refunds and summarizes amounts', () => {
     const refund = createRefundRecord({
       swapId: 'swap-3',
