@@ -96,13 +96,15 @@ function calculateReputationScore(input, nowMs = Date.now()) {
     return { participantId, score: STARTING_SCORE, tier: "new", breakdown, swapCount: 0, dampened: true };
   }
 
-  let raw = Object.values(breakdown).reduce((s, v) => s + v, 0);
+  // `total` is the full score: the base plus every breakdown component.
+  const total = STARTING_SCORE + Object.values(breakdown).reduce((s, v) => s + v, 0);
   const dampened = history.length < MIN_SWAPS_FOR_FULL;
-  if (!dampened) {
-    raw = STARTING_SCORE + raw;
-  } else {
+  let raw = total;
+  if (dampened) {
+    // Blend the total toward the base. The weight applies to the total, not to
+    // the base subtracted from it, so the score stays monotonic in history length (#1439).
     const weight = history.length / MIN_SWAPS_FOR_FULL;
-    raw = STARTING_SCORE + (raw - STARTING_SCORE) * weight;
+    raw = weight * total + (1 - weight) * STARTING_SCORE;
   }
 
   const score = Math.round(Math.min(MAX_SCORE, Math.max(MIN_SCORE, raw)));
