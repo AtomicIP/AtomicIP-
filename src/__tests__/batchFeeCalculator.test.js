@@ -4,6 +4,7 @@ const {
   FEE_TIERS,
   BASE_FEE_PER_SWAP,
   MAX_BATCH_SIZE,
+  MAX_OVERRIDE_FEE_BPS,
 } = require("../batch/batchFeeCalculator");
 
 describe("getTierRate", () => {
@@ -35,6 +36,35 @@ describe("calculateBatchFees — validation", () => {
   });
   test("throws on zero value", () => {
     expect(() => calculateBatchFees([{ amount: 1, value: 0 }])).toThrow(RangeError);
+  });
+});
+
+describe("#1443 — overrideFeeBps range", () => {
+  const swaps = [{ amount: 1, value: 1000 }];
+
+  test("documents the range as 0 to the highest tier rate", () => {
+    expect(MAX_OVERRIDE_FEE_BPS).toBe(Math.max(...FEE_TIERS.map((t) => t.bps)));
+  });
+
+  test.each([0, MAX_OVERRIDE_FEE_BPS])("accepts boundary value %p", (bps) => {
+    expect(calculateBatchFees(swaps, { overrideFeeBps: bps }).effectiveFeeBps).toBe(bps);
+  });
+
+  test.each([-1, -30, MAX_OVERRIDE_FEE_BPS + 1, 10_000])("rejects out-of-range value %p", (bps) => {
+    expect(() => calculateBatchFees(swaps, { overrideFeeBps: bps })).toThrow(RangeError);
+  });
+
+  test.each([NaN, Infinity, -Infinity, "10", true])("rejects non-finite or non-numeric value %p", (bps) => {
+    expect(() => calculateBatchFees(swaps, { overrideFeeBps: bps })).toThrow(RangeError);
+  });
+
+  test("a negative override never produces a negative fee", () => {
+    expect(() => calculateBatchFees(swaps, { overrideFeeBps: -5 })).toThrow(RangeError);
+  });
+
+  test("null and undefined fall back to the tier rate", () => {
+    expect(calculateBatchFees(swaps, { overrideFeeBps: undefined }).effectiveFeeBps).toBe(30);
+    expect(calculateBatchFees(swaps, { overrideFeeBps: null }).effectiveFeeBps).toBe(30);
   });
 });
 

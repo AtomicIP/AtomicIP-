@@ -9,10 +9,16 @@
  *  - Oracle-based price feeds (pluggable)
  *  - Price floor / ceiling guards
  *  - Batch price summary with effective rates
+ *
+ * Money: every price is an integer in minor units (see batchMoney.js).
+ * Discounts and surcharges are reported separately; totals are exact.
  */
 
-const BPS_DENOM      = 10_000;
-const MAX_BATCH_SIZE = 100;
+const { assertMinorUnits, sumMinorUnits, floorDivExact } = require("./batchMoney");
+
+const BPS_DENOM         = 10_000;
+const MAX_BATCH_SIZE    = 100;
+const MIN_ADJUSTED_PRICE = 1; // minor units; markdowns may not go below this
 
 // ── Default pricing tiers (discount in BPS off base price) ───────────────────
 const DEFAULT_VOLUME_TIERS = [
@@ -30,8 +36,22 @@ function validateSwapPriceEntry(entry, index) {
     throw new TypeError(`Entry at index ${index} must be an object.`);
   if (!entry.swapId)
     throw new TypeError(`Entry at index ${index}: swapId is required.`);
-  if (typeof entry.basePrice !== "number" || entry.basePrice <= 0)
-    throw new RangeError(`Entry at index ${index}: basePrice must be a positive number.`);
+  if (!Number.isSafeInteger(entry.basePrice) || entry.basePrice <= 0)
+    throw new RangeError(`Entry at index ${index}: basePrice must be a positive integer in minor units.`);
+}
+
+/**
+ * An optional price (override or oracle) is either absent/non-positive (meaning
+ * "not provided") or a positive integer in minor units. Anything else is rejected.
+ */
+function isProvidedPrice(value, label) {
+  if (typeof value !== "number" || value <= 0) {
+    return false;
+  }
+  if (!Number.isSafeInteger(value)) {
+    throw new RangeError(`${label} must be a positive integer in minor units.`);
+  }
+  return true;
 }
 
 function validatePriceBounds(price, floor, ceiling, swapId) {
@@ -66,13 +86,22 @@ function resolveVolumeTierDiscount(count, tiers = DEFAULT_VOLUME_TIERS) {
  * @returns {number}
  */
 function applyDiscount(price, discountBps) {
-  return price - Math.floor((price * discountBps) / BPS_DENOM);
+  assertMinorUnits(price, "price");
+  const product = price * discountBps;
+  if (!Number.isSafeInteger(product)) {
+    throw new RangeError("price * discountBps exceeds the safe integer range.");
+  }
+  return price - floorDivExact(product, BPS_DENOM);
 }
 
 // ── Core ──────────────────────────────────────────────────────────────────────
 
 /**
  * Calculate dynamic prices for a batch of swaps.
+ *
+ * All prices are integers in minor units. Override and oracle prices, when
+ * provided, must be positive integers. A price above base is a surcharge
+ * (surchargeAmount); only a price below base is a discount (discountAmount).
  *
  * @param {Array<{ swapId, basePrice, overridePrice?: number }>} swaps
  * @param {object} [options]
@@ -87,7 +116,8 @@ function applyDiscount(price, discountBps) {
  * @property {string|number} swapId
  * @property {number}        basePrice
  * @property {number}        discountBps
- * @property {number}        discountAmount
+ * @property {number}        discountAmount   - >= 0, reduction below base
+ * @property {number}        surchargeAmount  - >= 0, increase above base
  * @property {number}        finalPrice
  * @property {string}        priceSource   - "override" | "oracle" | "volume_tier" | "base"
  *
@@ -96,7 +126,8 @@ function applyDiscount(price, discountBps) {
  * @property {number}          volumeDiscountBps
  * @property {number}          totalBaseValue
  * @property {number}          totalFinalValue
- * @property {number}          totalDiscount
+ * @property {number}          totalDiscount    - sum of discountAmount
+ * @property {number}          totalSurcharge   - sum of surchargeAmount
  * @property {SwapPriceEntry[]} prices
  */
 function calculateBatchPrices(swaps, options = {}) {
@@ -122,22 +153,18 @@ function calculateBatchPrices(swaps, options = {}) {
   const prices = swaps.map((swap) => {
     let finalPrice;
     let priceSource;
-    let discountBps    = 0;
-    let discountAmount = 0;
+    let discountBps = 0;
 
-    if (typeof swap.overridePrice === "number" && swap.overridePrice > 0) {
+    const hasOverride = isProvidedPrice(swap.overridePrice, `Swap ${swap.swapId}: overridePrice`);
+    // The oracle is consulted only when no override applies.
+    const oraclePrice = !hasOverride && oracleFn ? oracleFn(swap.swapId) : undefined;
+
+    if (hasOverride) {
       finalPrice  = swap.overridePrice;
       priceSource = "override";
-    } else if (oracleFn) {
-      const oraclePrice = oracleFn(swap.swapId);
-      if (typeof oraclePrice === "number" && oraclePrice > 0) {
-        finalPrice  = oraclePrice;
-        priceSource = "oracle";
-      } else {
-        finalPrice  = applyDiscount(swap.basePrice, volumeDiscountBps);
-        discountBps = volumeDiscountBps;
-        priceSource = "volume_tier";
-      }
+    } else if (isProvidedPrice(oraclePrice, `Swap ${swap.swapId}: oracle price`)) {
+      finalPrice  = oraclePrice;
+      priceSource = "oracle";
     } else if (volumeDiscountBps > 0) {
       finalPrice  = applyDiscount(swap.basePrice, volumeDiscountBps);
       discountBps = volumeDiscountBps;
@@ -147,28 +174,34 @@ function calculateBatchPrices(swaps, options = {}) {
       priceSource = "base";
     }
 
-    discountAmount = swap.basePrice - finalPrice;
     validatePriceBounds(finalPrice, priceFloor, priceCeiling, swap.swapId);
+
+    // Discount and surcharge are mutually exclusive per entry and both non-negative,
+    // so an override above base is reported as a surcharge, never as a negative discount.
+    const discountAmount  = Math.max(0, swap.basePrice - finalPrice);
+    const surchargeAmount = Math.max(0, finalPrice - swap.basePrice);
 
     return {
       swapId:        swap.swapId,
       basePrice:     swap.basePrice,
       discountBps,
       discountAmount,
+      surchargeAmount,
       finalPrice,
       priceSource,
     };
   });
 
-  const totalBaseValue  = prices.reduce((s, p) => s + p.basePrice, 0);
-  const totalFinalValue = prices.reduce((s, p) => s + p.finalPrice, 0);
+  const totalBaseValue  = sumMinorUnits(prices.map((p) => p.basePrice), "totalBaseValue");
+  const totalFinalValue = sumMinorUnits(prices.map((p) => p.finalPrice), "totalFinalValue");
 
   return {
     batchSize:        swaps.length,
     volumeDiscountBps,
     totalBaseValue,
     totalFinalValue,
-    totalDiscount:    totalBaseValue - totalFinalValue,
+    totalDiscount:    sumMinorUnits(prices.map((p) => p.discountAmount), "totalDiscount"),
+    totalSurcharge:   sumMinorUnits(prices.map((p) => p.surchargeAmount), "totalSurcharge"),
     prices,
   };
 }
@@ -176,22 +209,43 @@ function calculateBatchPrices(swaps, options = {}) {
 /**
  * Apply a flat percentage markup/markdown to all prices in a batch.
  *
+ * `adjustmentBps` must be a finite number within [-BPS_DENOM, BPS_DENOM],
+ * i.e. between -100% and +100%. A markdown that would take a price below
+ * MIN_ADJUSTED_PRICE (1 minor unit) is rejected with RangeError rather than
+ * clamped, so no swap is silently repriced to a value the caller did not ask for.
+ *
  * @param {Array<{ swapId, basePrice }>} swaps
- * @param {number} adjustmentBps  - positive = markup, negative = markdown
+ * @param {number} adjustmentBps  - positive = markup, negative = markdown; finite, in [-10000, 10000]
  * @returns {Array<{ swapId, basePrice, adjustedPrice, adjustmentBps }>}
  */
 function applyBatchPriceAdjustment(swaps, adjustmentBps) {
   if (!Array.isArray(swaps) || swaps.length === 0)
     throw new TypeError("swaps must be a non-empty array.");
-  if (typeof adjustmentBps !== "number")
-    throw new TypeError("adjustmentBps must be a number.");
+  if (typeof adjustmentBps !== "number" || !Number.isFinite(adjustmentBps))
+    throw new TypeError("adjustmentBps must be a finite number.");
+  if (adjustmentBps < -BPS_DENOM || adjustmentBps > BPS_DENOM)
+    throw new RangeError(
+      `adjustmentBps must be between -${BPS_DENOM} and ${BPS_DENOM} inclusive.`
+    );
 
   return swaps.map((swap, i) => {
     validateSwapPriceEntry(swap, i);
-    const delta         = Math.floor((swap.basePrice * Math.abs(adjustmentBps)) / BPS_DENOM);
-    const adjustedPrice = adjustmentBps >= 0
-      ? swap.basePrice + delta
-      : Math.max(1, swap.basePrice - delta);
+    const delta = floorDivExact(swap.basePrice * Math.abs(adjustmentBps), BPS_DENOM);
+    if (adjustmentBps >= 0) {
+      return {
+        swapId: swap.swapId,
+        basePrice: swap.basePrice,
+        adjustedPrice: swap.basePrice + delta,
+        adjustmentBps
+      };
+    }
+
+    const adjustedPrice = swap.basePrice - delta;
+    if (adjustedPrice < MIN_ADJUSTED_PRICE) {
+      throw new RangeError(
+        `Entry at index ${i}: markdown of ${adjustmentBps} bps would reduce price ${swap.basePrice} below minimum ${MIN_ADJUSTED_PRICE}.`
+      );
+    }
     return { swapId: swap.swapId, basePrice: swap.basePrice, adjustedPrice, adjustmentBps };
   });
 }
