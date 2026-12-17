@@ -28,7 +28,15 @@ function validateRoyaltyConfig(config) {
   if (config.beneficiaries.length > MAX_BENEFICIARIES)
     throw new RangeError(`Maximum ${MAX_BENEFICIARIES} beneficiaries per asset.`);
 
-  const totalShare = config.beneficiaries.reduce((s, b) => s + (b.shareBps ?? 0), 0);
+  for (const b of config.beneficiaries) {
+    // Reject non-numeric shares: with `+`, string values concatenate instead of adding.
+    if (typeof b.shareBps !== "number" || !Number.isInteger(b.shareBps))
+      throw new TypeError("beneficiary shareBps must be an integer number of basis points.");
+    if (b.shareBps < 0 || b.shareBps > BPS_DENOM)
+      throw new RangeError(`beneficiary shareBps must be between 0 and ${BPS_DENOM}.`);
+  }
+
+  const totalShare = config.beneficiaries.reduce((s, b) => s + b.shareBps, 0);
   if (Math.abs(totalShare - BPS_DENOM) > 1)
     throw new RangeError(`Beneficiary shares must sum to ${BPS_DENOM} bps (got ${totalShare}).`);
 }
@@ -58,6 +66,13 @@ function recordRoyaltyEvent(ledger, swapId, calculation) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!swapId) throw new TypeError("swapId is required.");
 
+  // Idempotent on (swapId, assetId): replaying the same sale must not add a
+  // second set of PENDING entries, or processPayouts would pay them twice.
+  const existing = ledger.filter(
+    (e) => e.swapId === swapId && e.assetId === calculation.assetId
+  );
+  if (existing.length > 0) return existing;
+
   const createdAt = new Date().toISOString();
   const entries = calculation.payouts.map((p, i) => ({
     entryId: `${swapId}-${calculation.assetId}-${i}`,
@@ -80,10 +95,13 @@ function processPayouts(ledger, beneficiaryId, options = {}) {
   let remaining = maxAmount;
   const paid = [];
 
+  // maxAmount is a cumulative cap on the total paid in this call. An entry that
+  // would exceed the remaining budget is skipped, not treated as the end of the
+  // ledger, so smaller entries after it can still be paid.
   for (const entry of ledger) {
     if (entry.beneficiaryId !== beneficiaryId) continue;
     if (entry.status !== "PENDING") continue;
-    if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
+    if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
     entry.paidAt = new Date().toISOString();
