@@ -118,3 +118,50 @@ describe('compressBatchSwapsAsync / decompressBatchSwapsAsync (#1446)', () => {
     expect(await decompressBatchSwapsAsync(compressed)).toEqual(swaps);
   });
 });
+
+describe('decompression limits — bomb and oversized array (#1445)', () => {
+  const zlib = require('zlib');
+  const {
+    decompressBatchSwapsAsync,
+    MAX_DECOMPRESSED_BYTES
+  } = require('../batch/batchCompressor');
+
+  // 20 MiB of zeros deflates to ~20 KB, far above the 10 MiB output cap.
+  const bomb = () => zlib.deflateSync(Buffer.alloc(20 * 1024 * 1024));
+
+  // Bypasses compressBatchSwaps' own validation to build an oversized payload.
+  const oversized = () =>
+    zlib.deflateSync(
+      Buffer.from(
+        JSON.stringify(
+          Array.from({ length: MAX_BATCH_SIZE + 1 }, (_, i) => swap(`o${i}`))
+        )
+      )
+    );
+
+  test('small compressed bomb is rejected by the output limit', () => {
+    const compressed = bomb();
+    expect(compressed.length).toBeLessThan(MAX_DECOMPRESSED_BYTES / 100);
+    expect(() => decompressBatchSwaps(compressed)).toThrow(RangeError);
+    expect(() => decompressBatchSwaps(compressed)).toThrow(/exceeds/);
+  });
+
+  test('async: compressed bomb is rejected by the output limit', async () => {
+    await expect(decompressBatchSwapsAsync(bomb())).rejects.toThrow(RangeError);
+  });
+
+  test('oversized array (MAX_BATCH_SIZE + 1) is rejected', () => {
+    expect(() => decompressBatchSwaps(oversized())).toThrow(RangeError);
+  });
+
+  test('async: oversized array is rejected', async () => {
+    await expect(decompressBatchSwapsAsync(oversized())).rejects.toThrow(
+      RangeError
+    );
+  });
+
+  test('a non-array payload is still rejected', () => {
+    const compressed = zlib.deflateSync(Buffer.from('{"a":1}'));
+    expect(() => decompressBatchSwaps(compressed)).toThrow('not an array');
+  });
+});
