@@ -65,6 +65,46 @@ describe("assessRiskFactor", () => {
   });
 });
 
+describe("assessRiskFactor non-finite inputs (#1424)", () => {
+  const NUMERIC_FIELDS = [
+    "swapValue",
+    "sellerReputationScore",
+    "sellerSwapCount",
+    "previousClaimsCount",
+    "completionRate",
+    "disputeRate",
+    "priceVolatilityPct",
+    "assetLiquidityScore",
+  ];
+  const NON_FINITE = [
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["-Infinity", -Infinity],
+  ];
+
+  test.each(NUMERIC_FIELDS.flatMap((field) => NON_FINITE.map(([label, value]) => [field, label, value])))(
+    "%s = %s throws RangeError",
+    (field, _label, value) => {
+      expect(() => assessRiskFactor({ swapValue: 1000, [field]: value })).toThrow(RangeError);
+      expect(() => assessRiskFactor({ swapValue: 1000, [field]: value })).toThrow(new RegExp(`${field} must be a finite number`));
+    }
+  );
+
+  test("a NaN swapValue is rejected by calculatePremium rather than producing a NaN premium", () => {
+    expect(() => calculatePremium(NaN, POLICY_TYPES.BASIC)).toThrow(RangeError);
+    expect(() => calculatePremium(Infinity, POLICY_TYPES.BASIC)).toThrow(RangeError);
+  });
+
+  test("a NaN risk input is rejected by calculatePremium rather than producing a NaN premium", () => {
+    expect(() => calculatePremium(10_000, POLICY_TYPES.STANDARD, { completionRate: NaN })).toThrow(RangeError);
+    expect(() => calculatePremium(10_000, POLICY_TYPES.STANDARD, { disputeRate: Infinity })).toThrow(RangeError);
+  });
+
+  test("absent (null/undefined) optional fields are still accepted", () => {
+    expect(() => assessRiskFactor({ swapValue: 1000, completionRate: undefined, disputeRate: null })).not.toThrow();
+  });
+});
+
 describe("calculatePremium", () => {
   test("throws on non-positive swapValue", () => {
     expect(() => calculatePremium(0, POLICY_TYPES.BASIC)).toThrow(RangeError);

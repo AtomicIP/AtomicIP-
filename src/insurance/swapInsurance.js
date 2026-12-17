@@ -50,6 +50,20 @@ const CLAIM_STATUSES = Object.freeze({
 const MAX_COVERAGE_RATIO = 1.0;
 const DEDUCTIBLE_RATIO   = 0.05;
 
+// Numeric inputs read by assessRiskFactor. Each must be a finite number when
+// supplied; NaN and ±Infinity would otherwise propagate through Math.min/max
+// and produce a NaN premium without any error.
+const NUMERIC_RISK_FIELDS = Object.freeze([
+  "swapValue",
+  "sellerReputationScore",
+  "sellerSwapCount",
+  "previousClaimsCount",
+  "completionRate",
+  "disputeRate",
+  "priceVolatilityPct",
+  "assetLiquidityScore",
+]);
+
 /**
  * Assess a risk multiplier for a swap based on seller reputation, claim history,
  * transaction value, and asset category.
@@ -60,8 +74,15 @@ const DEDUCTIBLE_RATIO   = 0.05;
  * @param {number} [swapMeta.swapValue]              - nominal swap value
  * @param {string} [swapMeta.assetCategory]          - e.g. "high_risk", "software"
  * @returns {number} risk factor ≥ 0.5 (applied as a premium multiplier)
+ * @throws {RangeError} if any supplied numeric field is not a finite number
  */
 function assessRiskFactor(swapMeta) {
+  for (const field of NUMERIC_RISK_FIELDS) {
+    const value = swapMeta[field];
+    if (value != null && !Number.isFinite(value))
+      throw new RangeError(`${field} must be a finite number, got ${String(value)}.`);
+  }
+
   let factor = 1.0;
 
   if (swapMeta.sellerReputationScore != null) {
