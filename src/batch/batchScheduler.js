@@ -11,6 +11,22 @@ const COMPLETED = 'COMPLETED';
 const FAILED = 'FAILED';
 const CANCELLED = 'CANCELLED';
 const MAX_BATCH_SIZE = 100;
+const DEFAULT_EXECUTOR_TIMEOUT_MS = 30_000;
+
+/**
+ * Race a promise against a timer. The timer is cleared once the promise
+ * settles, so a fast executor leaves nothing pending.
+ */
+function withTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Executor timed out after ${timeoutMs}ms.`)),
+      timeoutMs
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 function validateOperation(operation) {
   if (!operation || typeof operation !== 'object')
@@ -24,9 +40,18 @@ function validateOperation(operation) {
 }
 
 class BatchScheduler {
-  constructor() {
+  /**
+   * @param {{ executorTimeoutMs?: number }} [options]
+   *        Maximum time a single executor may run before its batch is marked
+   *        FAILED and the loop moves on. Defaults to 30 seconds.
+   */
+  constructor({ executorTimeoutMs = DEFAULT_EXECUTOR_TIMEOUT_MS } = {}) {
+    if (!Number.isFinite(executorTimeoutMs) || executorTimeoutMs <= 0)
+    {throw new RangeError('executorTimeoutMs must be a positive finite number.');}
+
     this.operations = new Map();
     this.runQueue = Promise.resolve();
+    this.executorTimeoutMs = executorTimeoutMs;
   }
 
   schedule(operation, executeAt, executor) {
@@ -97,7 +122,10 @@ class BatchScheduler {
     const results = [];
     for (const record of due) {
       try {
-        record.result = await record.executor(record.operations);
+        record.result = await withTimeout(
+          record.executor(record.operations),
+          this.executorTimeoutMs
+        );
         record.status = COMPLETED;
       } catch (error) {
         record.status = FAILED;
