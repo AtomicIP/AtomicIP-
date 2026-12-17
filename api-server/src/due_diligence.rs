@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use utoipa::ToSchema;
 
+use crate::auth::AuthExtension;
 use crate::schemas::{ErrorResponse, IpRecord};
 
 const RISK_SUMMARY_DISCLAIMER: &str = "This technical risk summary is not a legal opinion or legal advice. It does not assess patentability, infringement, enforceability, freedom to operate, or legal ownership.";
@@ -66,7 +67,14 @@ pub enum MatchKind {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct PriorArtMatch {
     pub ip_id: u64,
-    pub owner: String,
+    /// Opaque reference to the matched commitment. Derived from `ip_id` only,
+    /// so it reveals nothing about who owns the match (#1420).
+    pub reference: String,
+    /// Owner of the matched commitment. Present only in the full report, which
+    /// is returned to the authenticated owner of the subject IP. Public reports
+    /// omit it so one owner's address is never shown to another (#1420).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub timestamp: u64,
     /// Symmetric-difference size between the two feature-fingerprint sets.
     /// Zero means the feature sets are identical; an exact commitment-hash
@@ -221,6 +229,16 @@ fn ownership_checks(record: &IpRecord, claimed_owner: Option<&str>) -> Vec<Check
     checks
 }
 
+/// Opaque reference for a prior-art match (#1420). A domain-separated hash of
+/// the matched IP id: stable across reports, but it carries no owner information.
+fn prior_art_reference(ip_id: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"due-diligence-prior-art:");
+    hasher.update(ip_id.to_be_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
 fn find_prior_art(record: &IpRecord, index: &[IpRecord]) -> Vec<PriorArtMatch> {
     let mut matches: Vec<PriorArtMatch> = index
         .iter()
@@ -230,7 +248,8 @@ fn find_prior_art(record: &IpRecord, index: &[IpRecord]) -> Vec<PriorArtMatch> {
                 // Identical commitment hash: definite exact duplicate.
                 return Some(PriorArtMatch {
                     ip_id: other.ip_id,
-                    owner: other.owner.clone(),
+                    reference: prior_art_reference(other.ip_id),
+                    owner: Some(other.owner.clone()),
                     timestamp: other.timestamp,
                     distance: 0,
                     kind: MatchKind::ExactDuplicate,
@@ -244,7 +263,8 @@ fn find_prior_art(record: &IpRecord, index: &[IpRecord]) -> Vec<PriorArtMatch> {
             if distance <= NEAR_DUPLICATE_MAX_DISTANCE {
                 Some(PriorArtMatch {
                     ip_id: other.ip_id,
-                    owner: other.owner.clone(),
+                    reference: prior_art_reference(other.ip_id),
+                    owner: Some(other.owner.clone()),
                     timestamp: other.timestamp,
                     distance,
                     kind: MatchKind::NearDuplicate,
@@ -366,9 +386,16 @@ fn checked_now(
         (status = 404, description = "IP record not found", body = ErrorResponse)
     )
 )]
+///
+/// Anonymous callers and callers who do not own the subject IP receive the
+/// redacted report: prior-art matches carry only an opaque `reference`, and
+/// `claimed_owner` is not checked, because a match result would confirm who
+/// owns the IP (#1420). The authenticated owner of the subject IP receives the
+/// full report.
 pub async fn get_due_diligence(
     Path(ip_id): Path<u64>,
     Query(query): Query<DueDiligenceQuery>,
+    caller: Option<axum::Extension<AuthExtension>>,
 ) -> Result<Json<DueDiligenceReport>, (StatusCode, Json<ErrorResponse>)> {
     let record = crate::handlers::indexed_record(ip_id).ok_or_else(|| {
         (
@@ -384,7 +411,40 @@ pub async fn get_due_diligence(
         .filter(|owner| !owner.trim().is_empty());
     let index = crate::handlers::indexed_records();
     let now = checked_now(now_secs)?;
-    Ok(Json(run(&record, claimed_owner, &index, now)))
+    let viewer_owns = viewer_owns_record(caller.as_ref().map(|axum::Extension(c)| c), &record);
+    Ok(Json(report_for_viewer(&record, claimed_owner, &index, now, viewer_owns)))
+}
+
+/// Whether the authenticated caller is the owner of `record` (#1420).
+fn viewer_owns_record(caller: Option<&AuthExtension>, record: &IpRecord) -> bool {
+    caller.is_some_and(|AuthExtension(claims)| {
+        claims.address == record.owner || claims.sub == record.owner
+    })
+}
+
+/// Full report for the subject's owner, redacted report for everyone else (#1420).
+pub fn report_for_viewer(
+    record: &IpRecord,
+    claimed_owner: Option<&str>,
+    index: &[IpRecord],
+    now: u64,
+    viewer_owns: bool,
+) -> DueDiligenceReport {
+    if viewer_owns {
+        run(record, claimed_owner, index, now)
+    } else {
+        redact_for_public(run(record, None, index, now))
+    }
+}
+
+/// Removes owner addresses from prior-art matches. The owner-match check is
+/// not part of the public report, so it is not evaluated here either.
+pub fn redact_for_public(mut report: DueDiligenceReport) -> DueDiligenceReport {
+    for found in &mut report.prior_art {
+        found.owner = None;
+    }
+    report.ownership.retain(|item| item.name != "owner_matches_claim");
+    report
 }
 
 #[cfg(test)]
@@ -545,5 +605,71 @@ mod tests {
         let (status, body) = result.expect_err("a failed clock read must not produce a report");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body.0.error.contains("clock"));
+    }
+
+    // ── Owner privacy in prior-art matches (#1420) ────────────────────────────
+
+    /// Subject owned by seller 1; an earlier identical commitment owned by seller 2.
+    fn two_owner_fixture() -> (IpRecord, Vec<IpRecord>, String) {
+        let subject = record(2, [0xAA; 32], 100);
+        let other_owner = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let mut prior = record(1, [0xAA; 32], 50);
+        prior.owner = other_owner.clone();
+        (subject, vec![prior], other_owner)
+    }
+
+    #[test]
+    fn public_report_omits_other_owners_address() {
+        let (subject, index, other_owner) = two_owner_fixture();
+        let report = report_for_viewer(&subject, None, &index, NOW, false);
+        assert_eq!(report.prior_art.len(), 1, "the match itself is still reported");
+        let body = serde_json::to_string(&report).unwrap();
+        assert!(!body.contains(&other_owner), "owner address leaked in public report: {body}");
+        assert!(report.prior_art[0].owner.is_none());
+        assert!(report.prior_art[0].reference.len() == 32);
+    }
+
+    #[test]
+    fn public_report_ignores_claimed_owner_probe() {
+        let (subject, index, other_owner) = two_owner_fixture();
+        // Probing the other owner's address must not reveal whether it owns anything.
+        let report = report_for_viewer(&subject, Some(&other_owner), &index, NOW, false);
+        assert!(report.ownership.iter().all(|item| item.name != "owner_matches_claim"));
+        assert!(!serde_json::to_string(&report).unwrap().contains(&other_owner));
+    }
+
+    #[test]
+    fn subject_owner_gets_full_report() {
+        let (subject, index, other_owner) = two_owner_fixture();
+        let report = report_for_viewer(&subject, None, &index, NOW, true);
+        assert_eq!(report.prior_art[0].owner.as_deref(), Some(other_owner.as_str()));
+    }
+
+    #[test]
+    fn unrelated_caller_is_not_the_subject_owner() {
+        let (subject, _, _) = two_owner_fixture();
+        let stranger = AuthExtension(crate::auth::Claims {
+            sub: stellar_key(9),
+            address: stellar_key(9),
+            exp: 0,
+            iat: 0,
+            token_type: "access".to_string(),
+        });
+        assert!(!viewer_owns_record(Some(&stranger), &subject));
+        assert!(!viewer_owns_record(None, &subject));
+        let owner = AuthExtension(crate::auth::Claims {
+            sub: subject.owner.clone(),
+            address: String::new(),
+            exp: 0,
+            iat: 0,
+            token_type: "access".to_string(),
+        });
+        assert!(viewer_owns_record(Some(&owner), &subject));
+    }
+
+    #[test]
+    fn opaque_reference_is_stable_and_distinct_per_match() {
+        assert_eq!(prior_art_reference(1), prior_art_reference(1));
+        assert_ne!(prior_art_reference(1), prior_art_reference(2));
     }
 }
