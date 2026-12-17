@@ -481,7 +481,7 @@ async fn main() {
     let _ = container.register_singleton(Arc::new(events::create_event_broadcaster().0), "sse_broadcaster".to_string());
     let _ = container.register_singleton(Arc::new(health::HealthChecker::new()), "health_checker".to_string());
     let _ = container.register_singleton(Arc::new(websocket::ConnectionLimiter::from_env()), "sse_limiter".to_string());
-    let _ = container.register_singleton(rate_limiter.clone(), "rate_limiter".to_string());
+    let _ = container.register_singleton(Arc::new(rate_limiter), "rate_limiter".to_string());
 
     let state = match build_state(&container) {
         Ok(state) => state,
@@ -681,7 +681,6 @@ fn build_app() -> Router {
         .route("/auth/2fa/backup-code", post(handlers::use_backup_code))
         .route("/auth/session/status", post(handlers::check_session))
         .route("/auth/extend-session", post(handlers::extend_session))
-        .route("/openapi.json", get(openapi_handler))
         .route("/docs", get(docs::docs_handler))
         .route("/docs/markdown", get(docs::docs_markdown_handler))
         .with_state(state)
