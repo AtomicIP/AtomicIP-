@@ -42,6 +42,7 @@ const CLAIM_STATUSES = Object.freeze({
   APPROVED: "APPROVED",
   REJECTED: "REJECTED",
   PAID:     "PAID",
+  MANUAL_REVIEW: "MANUAL_REVIEW",
 });
 
 const MAX_COVERAGE_RATIO = 1.0;
@@ -215,14 +216,20 @@ function fileClaim(policy, claim) {
 //   - ESCALATE → the dispute has not reached a final ruling; nothing is
 //                triggered until it resolves to one of the above.
 //
-// The arbitration ruling itself stands in as the claim's evidence — a buyer
-// who already went through on-chain/committee arbitration should not have to
-// separately re-litigate the same facts to satisfy `fileClaim`'s evidence
-// requirement.
+// The arbitration ruling stands in as the claim's evidence — a buyer who
+// already went through on-chain/committee arbitration should not have to
+// separately re-litigate the same facts. The ruling must be referenced by a
+// verifiable identifier (`rulingRef.eventId`, e.g. an on-chain event ID) that
+// is bound to the same swap as the policy; a bare generated string is not
+// accepted. Approvals above `MANUAL_REVIEW_THRESHOLD` are routed to manual
+// review and do not consume coverage.
 //
 // See docs/atomic-swap.md, "#876: Dispute-to-Insurance Payout Link".
 
 const DISPUTE_RESOLVED_STATE = "RESOLVED";
+
+/** Shortfalls above this amount are routed to manual review instead of auto-approval. */
+const MANUAL_REVIEW_THRESHOLD = 50_000;
 
 /**
  * Determine whether a resolved swap dispute should trigger an automatic
@@ -235,10 +242,11 @@ const DISPUTE_RESOLVED_STATE = "RESOLVED";
  * with the policy and the matching resolution result.
  *
  * @param {InsurancePolicy} policy
- * @param {{ swapId: string, newState: string, resolutionType: string, initiatorAmount: number|null, counterpartyAmount: number|null }} disputeResolution
+ * @param {{ swapId: string, newState: string, resolutionType: string, initiatorAmount: number|null, counterpartyAmount: number|null, rulingRef: { eventId: string, swapId: string } }} disputeResolution
  *        A single result entry as produced by `resolveOne`/`resolveBatchDisputes`
- *        in `src/batch/batchDisputeResolver.js`.
- * @param {{ event?: string, evidence?: string }} [options]
+ *        in `src/batch/batchDisputeResolver.js`, plus the `rulingRef` identifying
+ *        the arbitration ruling that finalised it.
+ * @param {{ event?: string, manualReviewThreshold?: number }} [options]
  * @returns {{ triggered: boolean, reason?: string, shortfall?: number, claim?: object }}
  */
 function evaluateDisputePayout(policy, disputeResolution, options = {}) {
@@ -262,12 +270,32 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
   if (shortfall <= 0)
     return { triggered: false, reason: "Buyer received full recovery from dispute resolution; no payout needed." };
 
-  const event    = options.event ?? COVERAGE_EVENTS.NON_DELIVERY;
-  const evidence = options.evidence ??
-    `Dispute for swap ${disputeResolution.swapId} resolved via ${disputeResolution.resolutionType}; ` +
-    `the arbitration ruling itself is the evidence for this claim.`;
+  const ruling = disputeResolution.rulingRef;
+  if (!ruling || typeof ruling.eventId !== "string" || ruling.eventId.trim() === "")
+    return { triggered: false, reason: "Missing verifiable arbitration ruling reference (eventId)." };
 
-  const claim = fileClaim(policy, { event, claimedAmount: shortfall, evidence });
+  if (ruling.swapId !== policy.swapId)
+    return { triggered: false, reason: "Arbitration ruling reference does not match this policy's swap." };
+
+  const event     = options.event ?? COVERAGE_EVENTS.NON_DELIVERY;
+  const threshold = options.manualReviewThreshold ?? MANUAL_REVIEW_THRESHOLD;
+
+  if (shortfall > threshold) {
+    return {
+      triggered: true,
+      shortfall,
+      claim: {
+        status:        CLAIM_STATUSES.MANUAL_REVIEW,
+        payout:        0,
+        claimedAmount: shortfall,
+        reason:        `Shortfall ${shortfall} exceeds manual review threshold ${threshold}.`,
+        rulingEventId: ruling.eventId,
+      },
+    };
+  }
+
+  const evidence = `arbitration ruling ${ruling.eventId} for swap ${policy.swapId}`;
+  const claim    = fileClaim(policy, { event, claimedAmount: shortfall, evidence });
 
   return { triggered: true, shortfall, claim };
 }
@@ -278,8 +306,8 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
  * cover their swaps.
  *
  * @param {Array<InsurancePolicy>} policies
- * @param {Array<object>} disputeResolutions - results from `resolveBatchDisputes(...).results`
- * @param {{ event?: string, evidence?: string }} [options]
+ * @param {Array<object>} disputeResolutions - results from `resolveBatchDisputes(...).results`, each with a `rulingRef`
+ * @param {{ event?: string, manualReviewThreshold?: number }} [options]
  * @returns {Array<{ swapId: string, triggered: boolean, reason?: string, shortfall?: number, claim?: object }>}
  */
 function processDisputeResolutions(policies, disputeResolutions, options = {}) {

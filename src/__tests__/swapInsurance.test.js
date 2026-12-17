@@ -135,6 +135,11 @@ describe("fileClaim", () => {
 
 // ── #876: dispute-resolution → insurance payout integration ───────────────────
 
+const withRuling = (result, eventId = "evt-ruling-1") => ({
+  ...result,
+  rulingRef: { eventId, swapId: result.swapId },
+});
+
 describe("evaluateDisputePayout", () => {
   const buildPolicy = (overrides = {}) =>
     issuePolicy({
@@ -145,11 +150,14 @@ describe("evaluateDisputePayout", () => {
       ...overrides,
     });
 
+  const resolveOneDispute = (policy, resolution) => {
+    const dispute = { swapId: policy.swapId, state: "OPEN", amount: policy.coverageAmount };
+    return resolveBatchDisputes([dispute], [resolution]).results[0];
+  };
+
   test("full dispute → payout flow: RELEASE against the buyer triggers an approved claim", () => {
     const policy = buildPolicy();
-    const dispute = { swapId: policy.swapId, state: "OPEN", amount: 10_000 };
-    const { results } = resolveBatchDisputes([dispute], [{ type: RESOLUTION_TYPES.RELEASE }]);
-    const resolution = results[0];
+    const resolution = withRuling(resolveOneDispute(policy, { type: RESOLUTION_TYPES.RELEASE }));
 
     const outcome = evaluateDisputePayout(policy, resolution);
 
@@ -161,10 +169,9 @@ describe("evaluateDisputePayout", () => {
 
   test("REFUND resolution does not trigger a payout (buyer already made whole via escrow)", () => {
     const policy = buildPolicy();
-    const dispute = { swapId: policy.swapId, state: "OPEN", amount: 10_000 };
-    const { results } = resolveBatchDisputes([dispute], [{ type: RESOLUTION_TYPES.REFUND }]);
+    const resolution = withRuling(resolveOneDispute(policy, { type: RESOLUTION_TYPES.REFUND }));
 
-    const outcome = evaluateDisputePayout(policy, results[0]);
+    const outcome = evaluateDisputePayout(policy, resolution);
 
     expect(outcome.triggered).toBe(false);
     expect(outcome.reason).toMatch(/no payout needed/i);
@@ -172,10 +179,9 @@ describe("evaluateDisputePayout", () => {
 
   test("ESCALATE resolution does not trigger a payout (no final ruling yet)", () => {
     const policy = buildPolicy();
-    const dispute = { swapId: policy.swapId, state: "OPEN", amount: 10_000 };
-    const { results } = resolveBatchDisputes([dispute], [{ type: RESOLUTION_TYPES.ESCALATE }]);
+    const resolution = withRuling(resolveOneDispute(policy, { type: RESOLUTION_TYPES.ESCALATE }));
 
-    const outcome = evaluateDisputePayout(policy, results[0]);
+    const outcome = evaluateDisputePayout(policy, resolution);
 
     expect(outcome.triggered).toBe(false);
     expect(outcome.reason).toMatch(/ESCALATED/);
@@ -183,13 +189,11 @@ describe("evaluateDisputePayout", () => {
 
   test("SPLIT resolution triggers a payout for only the buyer's shortfall", () => {
     const policy = buildPolicy();
-    const dispute = { swapId: policy.swapId, state: "OPEN", amount: 10_000 };
-    const { results } = resolveBatchDisputes(
-      [dispute],
-      [{ type: RESOLUTION_TYPES.SPLIT, splitRatio: 0.3 }] // buyer keeps 30%, 70% shortfall
+    const resolution = withRuling(
+      resolveOneDispute(policy, { type: RESOLUTION_TYPES.SPLIT, splitRatio: 0.3 }) // buyer keeps 30%, 70% shortfall
     );
 
-    const outcome = evaluateDisputePayout(policy, results[0]);
+    const outcome = evaluateDisputePayout(policy, resolution);
 
     expect(outcome.triggered).toBe(true);
     expect(outcome.shortfall).toBeCloseTo(7_000);
@@ -204,6 +208,7 @@ describe("evaluateDisputePayout", () => {
       resolutionType: RESOLUTION_TYPES.RELEASE,
       initiatorAmount: 0,
       counterpartyAmount: 10_000,
+      rulingRef: { eventId: "evt-1", swapId: "other-swap" },
     });
     expect(outcome.triggered).toBe(false);
     expect(outcome.reason).toMatch(/does not concern this policy/i);
@@ -217,21 +222,77 @@ describe("evaluateDisputePayout", () => {
       resolutionType: RESOLUTION_TYPES.RELEASE,
       initiatorAmount: 0,
       counterpartyAmount: 10_000,
+      rulingRef: { eventId: "evt-1", swapId: policy.swapId },
     });
     expect(outcome.triggered).toBe(false);
     expect(outcome.reason).toMatch(/not active/i);
   });
 
-  test("uses the arbitration ruling itself as evidence, so the claim is approved rather than pended", () => {
-    const policy = buildPolicy();
-    const outcome = evaluateDisputePayout(policy, {
+  describe("arbitration ruling reference (#1422)", () => {
+    const resolvedRelease = (policy, rulingRef, amount = 10_000) => ({
       swapId: policy.swapId,
       newState: "RESOLVED",
       resolutionType: RESOLUTION_TYPES.RELEASE,
       initiatorAmount: 0,
-      counterpartyAmount: 10_000,
+      counterpartyAmount: amount,
+      rulingRef,
     });
-    expect(outcome.claim.status).not.toBe(CLAIM_STATUSES.PENDING);
+
+    test("rejects a payout when the ruling reference is missing", () => {
+      const policy = buildPolicy();
+      const outcome = evaluateDisputePayout(policy, resolvedRelease(policy, undefined));
+
+      expect(outcome.triggered).toBe(false);
+      expect(outcome.reason).toMatch(/missing verifiable arbitration ruling reference/i);
+      expect(outcome.claim).toBeUndefined();
+    });
+
+    test("rejects a ruling reference with a blank eventId", () => {
+      const policy = buildPolicy();
+      const outcome = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "   ", swapId: policy.swapId }));
+
+      expect(outcome.triggered).toBe(false);
+      expect(outcome.reason).toMatch(/missing verifiable arbitration ruling reference/i);
+    });
+
+    test("rejects a ruling reference that belongs to a different swap", () => {
+      const policy = buildPolicy();
+      const outcome = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "evt-9", swapId: "swap-other" }));
+
+      expect(outcome.triggered).toBe(false);
+      expect(outcome.reason).toMatch(/does not match this policy's swap/i);
+      expect(outcome.claim).toBeUndefined();
+    });
+
+    test("routes a shortfall above the threshold to manual review without consuming coverage", () => {
+      const policy = buildPolicy({ swapValue: 100_000 });
+      const outcome = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "evt-42", swapId: policy.swapId }, 100_000));
+
+      expect(outcome.triggered).toBe(true);
+      expect(outcome.shortfall).toBe(100_000);
+      expect(outcome.claim.status).toBe(CLAIM_STATUSES.MANUAL_REVIEW);
+      expect(outcome.claim.payout).toBe(0);
+      expect(outcome.claim.rulingEventId).toBe("evt-42");
+    });
+
+    test("a shortfall exactly at the default threshold is still auto-approved", () => {
+      const policy = buildPolicy({ swapValue: 50_000 });
+      const outcome = evaluateDisputePayout(policy, resolvedRelease(policy, { eventId: "evt-7", swapId: policy.swapId }, 50_000));
+
+      expect(outcome.shortfall).toBe(50_000);
+      expect(outcome.claim.status).toBe(CLAIM_STATUSES.APPROVED);
+    });
+
+    test("manualReviewThreshold option overrides the default", () => {
+      const policy = buildPolicy();
+      const outcome = evaluateDisputePayout(
+        policy,
+        resolvedRelease(policy, { eventId: "evt-8", swapId: policy.swapId }),
+        { manualReviewThreshold: 5_000 }
+      );
+
+      expect(outcome.claim.status).toBe(CLAIM_STATUSES.MANUAL_REVIEW);
+    });
   });
 });
 
@@ -249,7 +310,7 @@ describe("processDisputeResolutions", () => {
       { type: RESOLUTION_TYPES.REFUND },
     ]);
 
-    const outcomes = processDisputeResolutions([policyA, policyB], results);
+    const outcomes = processDisputeResolutions([policyA, policyB], results.map((r) => withRuling(r)));
 
     expect(outcomes).toHaveLength(2);
     expect(outcomes[0].swapId).toBe("swap-a");
@@ -260,7 +321,14 @@ describe("processDisputeResolutions", () => {
 
   test("reports no policy found for a swap with no matching policy", () => {
     const outcomes = processDisputeResolutions([], [
-      { swapId: "orphan-swap", newState: "RESOLVED", resolutionType: RESOLUTION_TYPES.RELEASE, initiatorAmount: 0, counterpartyAmount: 100 },
+      {
+        swapId: "orphan-swap",
+        newState: "RESOLVED",
+        resolutionType: RESOLUTION_TYPES.RELEASE,
+        initiatorAmount: 0,
+        counterpartyAmount: 100,
+        rulingRef: { eventId: "evt-1", swapId: "orphan-swap" },
+      },
     ]);
     expect(outcomes[0].triggered).toBe(false);
     expect(outcomes[0].reason).toMatch(/no insurance policy found/i);
