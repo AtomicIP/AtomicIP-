@@ -233,6 +233,11 @@ function normaliseSwapId(swapId) {
   return swapId === undefined || swapId === null ? swapId : String(swapId);
 }
 
+/** True when a resolution amount is missing (null or undefined). */
+function isUnknownAmount(amount) {
+  return amount === undefined || amount === null;
+}
+
 /**
  * Determine whether a resolved swap dispute should trigger an automatic
  * insurance payout for the insured buyer, and if so, file (and adjudicate)
@@ -266,19 +271,27 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
   const { initiatorAmount, counterpartyAmount, resolutionType } = disputeResolution;
   let shortfall;
 
-  if (initiatorAmount == null && counterpartyAmount == null && resolutionType === "RELEASE") {
+  const initiatorUnknown = isUnknownAmount(initiatorAmount);
+  const counterpartyUnknown = isUnknownAmount(counterpartyAmount);
+
+  if (initiatorUnknown && counterpartyUnknown && resolutionType === 'RELEASE') {
     // RELEASE: the buyer recovers nothing, so the whole swap value is the shortfall.
-    if (typeof policy.swapValue !== "number" || !(policy.swapValue > 0))
+    if (typeof policy.swapValue !== 'number' || !(policy.swapValue > 0)) {
       return {
         triggered: false,
-        reason: "Policy does not record its swap value; cannot size the RELEASE shortfall.",
+        reason: 'Policy does not record its swap value; cannot size the RELEASE shortfall.'
       };
+    }
     shortfall = +policy.swapValue.toFixed(8);
-  } else if (initiatorAmount == null || counterpartyAmount == null) {
+  } else if (initiatorUnknown || counterpartyUnknown) {
     // REFUND always leaves the buyer whole, so unknown amounts do not change that.
     // Any other ruling with an unknown amount is incomplete: never treat it as zero.
-    if (resolutionType !== "REFUND")
-      return { triggered: false, reason: "Dispute resolution amounts are incomplete; cannot determine the shortfall." };
+    if (resolutionType !== 'REFUND') {
+      return {
+        triggered: false,
+        reason: 'Dispute resolution amounts are incomplete; cannot determine the shortfall.'
+      };
+    }
     shortfall = 0;
   } else {
     shortfall = +Number(counterpartyAmount).toFixed(8);
