@@ -1,6 +1,7 @@
 const {
   calculatePremium,
   issuePolicy,
+  clearPolicyIndex,
   fileClaim,
   assessRiskFactor,
   evaluateDisputePayout,
@@ -15,6 +16,10 @@ const {
   resolveBatchDisputes,
   RESOLUTION_TYPES,
 } = require("../batch/batchDisputeResolver");
+
+beforeEach(() => {
+  clearPolicyIndex();
+});
 
 describe("assessRiskFactor", () => {
   test("baseline risk factor is ~1.0", () => {
@@ -96,6 +101,44 @@ describe("issuePolicy", () => {
   test("BASIC policy does not cover FRAUD", () => {
     const p = issuePolicy({ ...req, policyType: POLICY_TYPES.BASIC });
     expect(p.coveredEvents).not.toContain(COVERAGE_EVENTS.FRAUD);
+  });
+
+  describe("double issuance (#1423)", () => {
+    test("rejects a second policy for the same swap", () => {
+      issuePolicy(req);
+      expect(() => issuePolicy(req)).toThrow(/already been issued for swap 'swap-1'/);
+    });
+
+    test("rejects a second policy for the same swap even with a different policy type", () => {
+      issuePolicy(req);
+      expect(() => issuePolicy({ ...req, policyType: POLICY_TYPES.BASIC })).toThrow(/already been issued/);
+    });
+
+    test("issues policies for different swaps independently", () => {
+      const a = issuePolicy(req);
+      const b = issuePolicy({ ...req, swapId: "swap-1b" });
+      expect(a.swapId).not.toBe(b.swapId);
+      expect(a.policyId).not.toBe(b.policyId);
+    });
+
+    test("policy IDs are not derived from the swap and type", () => {
+      const p = issuePolicy(req);
+      expect(p.policyId).toMatch(/^pol-[0-9a-f-]{36}$/);
+      expect(p.policyId).not.toContain("swap-1");
+      expect(p.policyId).not.toContain("premium");
+    });
+
+    test("policy IDs are unique across issued policies", () => {
+      const ids = new Set();
+      for (let i = 0; i < 50; i++) ids.add(issuePolicy({ ...req, swapId: `swap-bulk-${i}` }).policyId);
+      expect(ids.size).toBe(50);
+    });
+
+    test("clearing the index allows the same swap to be issued again", () => {
+      issuePolicy(req);
+      clearPolicyIndex();
+      expect(() => issuePolicy(req)).not.toThrow();
+    });
   });
 });
 

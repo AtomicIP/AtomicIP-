@@ -11,6 +11,8 @@
  * Premium = base_rate × coverage_multiplier × risk_factor × value
  */
 
+const { randomUUID } = require("crypto");
+
 const POLICY_TYPES = Object.freeze({
   BASIC:    "BASIC",
   STANDARD: "STANDARD",
@@ -127,21 +129,37 @@ function calculatePremium(swapValue, policyType, swapMeta = {}) {
   return { premium, riskFactor, coverageAmount, policyType, swapValue };
 }
 
+// Index of issued policies, keyed by swapId. A swap may carry at most one
+// policy; a second issuance for the same swap is rejected.
+const issuedPoliciesBySwapId = new Map();
+
+/**
+ * Clear the issued-policy index. Intended for tests and for process restarts
+ * in environments that rebuild the index from persistent storage.
+ */
+function clearPolicyIndex() {
+  issuedPoliciesBySwapId.clear();
+}
+
 /**
  * Issue an insurance policy for a swap.
  *
  * @param {{ swapId, policyType, swapValue, buyerId, swapMeta? }} req
  * @returns {InsurancePolicy}
+ * @throws {Error} if a policy has already been issued for `swapId`
  */
 function issuePolicy(req) {
   const { swapId, policyType, swapValue, buyerId, swapMeta = {} } = req;
   if (!swapId)  throw new TypeError("swapId is required.");
   if (!buyerId) throw new TypeError("buyerId is required.");
 
+  if (issuedPoliciesBySwapId.has(swapId))
+    throw new Error(`A policy has already been issued for swap '${swapId}'.`);
+
   const { premium, riskFactor, coverageAmount } = calculatePremium(swapValue, policyType, swapMeta);
 
-  return {
-    policyId:      `pol-${swapId}-${policyType.toLowerCase()}`,
+  const policy = {
+    policyId:      `pol-${randomUUID()}`,
     swapId,
     buyerId,
     policyType,
@@ -152,6 +170,9 @@ function issuePolicy(req) {
     issuedAt:      new Date().toISOString(),
     status:        "ACTIVE",
   };
+
+  issuedPoliciesBySwapId.set(swapId, policy);
+  return policy;
 }
 
 /**
@@ -328,6 +349,7 @@ function processDisputeResolutions(policies, disputeResolutions, options = {}) {
 module.exports = {
   calculatePremium,
   issuePolicy,
+  clearPolicyIndex,
   fileClaim,
   assessRiskFactor,
   evaluateDisputePayout,
