@@ -85,6 +85,17 @@ Backups are restore-tested daily and weekly off-cluster; see
    write freeze.
 7. Record the actual RTO/RPO in the incident report.
 
+### API server durable state (webhooks)
+
+Webhook registrations (including their signing secrets) and swap parties are
+**not** a cache. With `REDIS_URL` set they are stored in Redis under
+`atomicip:store:*`, so that instance needs AOF or RDB persistence, a
+`noeviction` memory policy, and access controls suited to secrets. Losing it
+drops every subscription. Without `REDIS_URL` they are written to
+`DATA_STORE_DIR` (default `./data`), which must be a persistent volume and only
+supports a single instance. Deployments with a read-only root filesystem or
+more than one replica must set `REDIS_URL`.
+
 ### 3.3 Restore: Redis
 
 Redis holds only rebuildable state. Provision a new instance, update `REDIS_URL`,

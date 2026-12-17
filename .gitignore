@@ -68,3 +68,6 @@ coverage/
 vrickish.md
 TODO.local.md
 NOTES.md
+
+# Local durable stores written by api-server
+data/

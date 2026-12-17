@@ -75,6 +75,7 @@ mod metrics;
 mod middleware_pipeline;
 mod schemas;
 mod soroban_rpc;
+mod storage;
 mod tracing_middleware;
 mod versioning;
 mod webhook;

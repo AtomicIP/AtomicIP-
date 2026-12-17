@@ -2239,7 +2239,8 @@ pub fn register_webhook_for_tests(
         other => return Err(WebhookError::InvalidScheme(other.to_string())),
     }
     check_literal_host_blocked(&parsed)?;
-    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string());
+    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string())
+        .map_err(|e| WebhookError::Storage(e.to_string()))?;
     Ok(registered_from_config(&config, true))
 }
 
@@ -2271,7 +2272,8 @@ where
             }
         }
     }
-    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string());
+    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string())
+        .map_err(|e| WebhookError::Storage(e.to_string()))?;
     Ok(registered_from_config(&config, true))
 }
 
@@ -2328,6 +2330,7 @@ where
 /// List the caller's registered webhooks (test helper mirroring the handler).
 pub fn list_webhooks_for_tests(owner: &str) -> Vec<RegisteredWebhook> {
     webhook::list_all()
+        .unwrap_or_default()
         .into_iter()
         .filter(|config| config.owner == owner)
         .map(|config| registered_from_config(&config, false))
@@ -2337,6 +2340,19 @@ pub fn list_webhooks_for_tests(owner: &str) -> Vec<RegisteredWebhook> {
 /// Clear the webhook registry (test helper).
 pub fn webhooks_clear_for_tests() {
     webhook::clear_all();
+}
+
+/// Log a storage failure and answer without exposing its details.
+fn webhook_store_unavailable(
+    error: crate::storage::StoreError,
+) -> (StatusCode, Json<ErrorResponse>) {
+    tracing::error!(%error, "webhook storage unavailable");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: "webhook storage is temporarily unavailable".to_string(),
+        }),
+    )
 }
 
 /// Register a webhook URL to receive signed swap event notifications.
@@ -2391,7 +2407,8 @@ pub async fn register_webhook(
         ));
     }
 
-    let config = webhook::register(url.to_string(), body.events, auth.address);
+    let config = webhook::register(url.to_string(), body.events, auth.address)
+        .map_err(webhook_store_unavailable)?;
 
     Ok(Json(WebhookResponse {
         id: config.id.to_string(),
@@ -2427,9 +2444,10 @@ pub fn redact_webhook_url(raw: &str) -> String {
 )]
 pub async fn list_webhooks(
     crate::auth::AuthExtension(auth): crate::auth::AuthExtension,
-) -> impl IntoResponse {
+) -> Result<Json<Vec<WebhookResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let owner = auth.address;
     let webhooks = webhook::list_all()
+        .map_err(webhook_store_unavailable)?
         .into_iter()
         .filter(|config| config.owner == owner)
         .map(|config| WebhookResponse {
@@ -2441,7 +2459,7 @@ pub async fn list_webhooks(
             secret: String::new(),
         })
         .collect::<Vec<_>>();
-    Json(webhooks)
+    Ok(Json(webhooks))
 }
 
 /// Unregister a webhook by ID.
@@ -2463,7 +2481,7 @@ pub async fn unregister_webhook(Path(id): Path<String>) -> Result<StatusCode, (S
         }),
     ))?;
 
-    if webhook::unregister(uuid) {
+    if webhook::unregister(uuid).map_err(webhook_store_unavailable)? {
         Ok(StatusCode::OK)
     } else {
         Err((
