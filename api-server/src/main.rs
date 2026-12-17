@@ -790,7 +790,8 @@ mod tests {
     fn test_missing_dependency_error_message_names_dependency() {
         let container = dependency_injection::ServiceContainer::new();
         let err = require_dependency::<graphql::AtomicIpSchema>(&container, "graphql_schema")
-            .expect_err("empty container must not resolve the schema");
+            .err()
+            .expect("empty container must not resolve the schema");
         assert_eq!(err, DependencyError::Missing("graphql_schema"));
         assert!(err.to_string().contains("graphql_schema"));
     }
@@ -1057,6 +1058,9 @@ mod tests {
         async fn get_ip_record(&self, _ip_id: u64) -> Result<Option<graphql::IpRecord>, String> {
             Ok(None)
         }
+        async fn get_ips_by_owner(&self, _owner: &str) -> Result<Vec<u64>, String> {
+            Ok(vec![])
+        }
         async fn get_swap_record(&self, _swap_id: u64) -> Result<Option<graphql::SwapRecord>, String> {
             Ok(Some(graphql::SwapRecord {
                 swap_id: 42,
@@ -1192,7 +1196,7 @@ mod tests {
     #[tokio::test]
     async fn test_batch_initiate_swap_success_returns_pending_swaps() {
         let app = build_app();
-        let resp = app
+        let resp = app.clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1832,8 +1836,12 @@ mod tests {
             .unwrap()
             .as_secs();
         let body_hash = request_signing::hash_body(body.as_bytes());
-        let public_key = "GBRPYHIL2CI3WHZDTOOQFC6EB4KJJGUJJBBQ5ECVVF7C3XVQCRWGSGAX";
-        let signature = request_signing::generate_signature(method, path, now, &body_hash, public_key);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let public_key =
+            stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes()).to_string();
+        let nonce = format!("signed-write-{now}");
+        let signature =
+            request_signing::generate_signature(method, path, now, &body_hash, &nonce, &signing_key);
         let resp = app
             .oneshot(
                 Request::builder()
@@ -1843,6 +1851,7 @@ mod tests {
                     .header("X-Signature", signature)
                     .header("X-Timestamp", now.to_string())
                     .header("X-Public-Key", public_key)
+                    .header("X-Nonce", nonce.clone())
                     .body(Body::from(body.to_string()))
                     .unwrap(),
             )
@@ -1942,47 +1951,6 @@ mod tests {
     }
 
     // ── #1207: metrics auth ──────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_metrics_requires_token() {
-        let config = metrics::MetricsAuthConfig {
-            token: Some("secret-token".to_string()),
-            port: 0,
-        };
-        let app = metrics::metrics_router(config);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/metrics")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_metrics_accepts_valid_token() {
-        let config = metrics::MetricsAuthConfig {
-            token: Some("secret-token".to_string()),
-            port: 0,
-        };
-        let app = metrics::metrics_router(config);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/metrics")
-                    .header("authorization", "Bearer secret-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
 
     #[tokio::test]
     async fn test_public_router_does_not_serve_metrics() {

@@ -773,6 +773,7 @@ mod tests {
             commitment_hash: "a".repeat(64),
             timestamp: 1600000000,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         };
         assert!(InvariantChecker::verify_ip_record(&record).is_ok());
     }
@@ -785,6 +786,7 @@ mod tests {
             commitment_hash: "invalid_short_hash".to_string(),
             timestamp: 1600000000,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         };
         assert_eq!(
             InvariantChecker::verify_ip_record(&record).unwrap_err().invariant_id,

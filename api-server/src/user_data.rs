@@ -244,14 +244,14 @@ mod tests {
 
     fn register_commitment_for_tests(owner: &str) -> u64 {
         let ip_id = next_ip_id();
-        COMMITMENT_INDEX.insert(
-            ip_id,
+        crate::handlers::index_record(
             IpRecord {
                 ip_id,
                 owner: owner.to_string(),
                 commitment_hash: "ab".repeat(32),
                 timestamp: 0,
                 revoked: false,
+                feature_fingerprints: Vec::new(),
             },
         );
         ip_id
@@ -285,7 +285,7 @@ mod tests {
         assert!(report.verified, "remaining references: {}", report.remaining_references);
         assert!(report.onchain_commitments_retained);
 
-        assert!(!COMMITMENT_INDEX.contains_key(&owned_ip));
+        assert!(crate::handlers::indexed_record(owned_ip).is_none());
         assert!(commitments::get_tags(owned_ip).is_empty());
         let watchlists = WATCHLISTS.lock().unwrap();
         assert!(!watchlists.get(&viewer).map_or(false, |ids| ids.contains(&owned_ip)));
@@ -304,7 +304,7 @@ mod tests {
 
     #[tokio::test]
     async fn handler_rejects_blank_user_id() {
-        let result = delete_user_handler(Path("   ".to_string())).await;
+        let result = delete_user_handler(Path("   ".to_string()), HeaderMap::new()).await;
 
         let (status, _) = result.unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -214,11 +214,20 @@ pub fn register(url: String, events: Vec<String>, owner: String) -> WebhookConfi
     REGISTRY.insert(config.id, config.clone());
     info!(
         webhook_id = %config.id,
-        url = %config.url,
+        host = log_host(&config.url).as_str(),
         owner = %config.owner,
         "Webhook registered"
     );
     config
+}
+
+/// Host portion of a webhook URL, safe to log. The path, query, fragment,
+/// port and userinfo can all carry secrets.
+fn log_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 pub fn supports_event(events: &[String], event: &str) -> bool {
@@ -599,7 +608,7 @@ mod tests {
                 .finish();
             let events = vec![SWAP_STATUS_CHANGED_EVENT.to_string()];
             let config = tracing::subscriber::with_default(subscriber, || {
-                register(url.to_string(), events.clone())
+                register(url.to_string(), events.clone(), "GOWNER".to_string())
             });
             // Registration must still retain the original delivery configuration.
             assert_eq!(config.url, url);

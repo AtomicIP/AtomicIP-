@@ -541,7 +541,7 @@ mod tests {
         let g1 = limiter.try_acquire("1.1.1.1").expect("first slot");
         let _g2 = limiter.try_acquire("2.2.2.2").expect("second slot");
         assert_eq!(limiter.open_connections(), 2);
-        assert_eq!(limiter.try_acquire("3.3.3.3").unwrap_err(), LimitError::GlobalLimit);
+        assert_eq!(limiter.try_acquire("3.3.3.3").err().unwrap(), LimitError::GlobalLimit);
         drop(g1);
         assert_eq!(limiter.open_connections(), 1);
         let _g3 = limiter.try_acquire("3.3.3.3").expect("slot freed");
@@ -553,7 +553,7 @@ mod tests {
         let g1 = limiter.try_acquire("1.1.1.1").expect("first slot");
         let _g2 = limiter.try_acquire("1.1.1.1").expect("second slot");
         assert_eq!(limiter.open_connections_for_ip("1.1.1.1"), 2);
-        assert_eq!(limiter.try_acquire("1.1.1.1").unwrap_err(), LimitError::PerIpLimit);
+        assert_eq!(limiter.try_acquire("1.1.1.1").err().unwrap(), LimitError::PerIpLimit);
         // Other IPs are unaffected.
         let _g3 = limiter.try_acquire("2.2.2.2").expect("other ip slot");
         drop(g1);

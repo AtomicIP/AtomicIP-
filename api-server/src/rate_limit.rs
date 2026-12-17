@@ -1139,7 +1139,7 @@ mod tests {
         assert!(limiter.check("b", Some("b"), now).await.allowed);
         assert!(limiter.check("c", Some("c"), now).await.allowed);
         assert!(!limiter.check("d", Some("d"), now).await.allowed);
-        let local = crate::lock_recover(&limiter.local);
+        let local = crate::lock_or_recover(&limiter.local);
         assert_eq!(local.cardinality_ips.len(), 1);
         assert_eq!(local.cardinality_users.len(), 1);
     }

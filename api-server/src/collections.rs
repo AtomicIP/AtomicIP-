@@ -351,12 +351,22 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Owner of each indexed commitment, used to check collection membership.
+fn indexed_owner_lookup() -> impl Fn(u64) -> Option<String> {
+    let owners: HashMap<u64, String> = crate::handlers::indexed_records()
+        .into_iter()
+        .map(|record| (record.ip_id, record.owner))
+        .collect();
+    move |ip_id| owners.get(&ip_id).cloned()
+}
+
 pub async fn create_collection(
     identity: Option<Extension<VerifiedPublicKey>>,
     Json(body): Json<CreateCollectionRequest>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| create(store, &who, &body.name, &body.ip_ids, now_secs()))
+    let lookup = indexed_owner_lookup();
+    with_store(|store| create(store, &who, &body.name, &body.ip_ids, now_secs(), &lookup))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -394,7 +404,8 @@ pub async fn add_collection_ips(
     Json(body): Json<IpIdsRequest>,
 ) -> Result<Json<Collection>, HttpError> {
     let who = requester(identity)?;
-    with_store(|store| add_ips(store, &id, &who, &body.ip_ids))
+    let lookup = indexed_owner_lookup();
+    with_store(|store| add_ips(store, &id, &who, &body.ip_ids, &lookup))
         .map(Json)
         .map_err(HttpError::from)
 }
@@ -464,7 +475,17 @@ mod tests {
             commitment_hash: String::new(),
             timestamp: 1,
             revoked,
+            feature_fingerprints: Vec::new(),
         }
+    }
+
+    /// Every IP exists and belongs to `key(seed)`.
+    fn owner_lookup(seed: u8) -> impl Fn(u64) -> Option<String> {
+        move |_| Some(key(seed))
+    }
+
+    fn empty_lookup(_: u64) -> Option<String> {
+        None
     }
 
     fn no_tags(_: u64) -> Vec<String> {

@@ -1151,6 +1151,7 @@ mod commitment_index_tests {
             commitment_hash: format!("hash-{}", ip_id),
             timestamp: ip_id,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         }
     }
 
