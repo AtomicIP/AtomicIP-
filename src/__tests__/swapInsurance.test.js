@@ -265,4 +265,79 @@ describe("processDisputeResolutions", () => {
     expect(outcomes[0].triggered).toBe(false);
     expect(outcomes[0].reason).toMatch(/no insurance policy found/i);
   });
+
+  test("matches swap IDs across string and numeric types (#1426)", () => {
+    const numericPolicy = issuePolicy({ swapId: 42, policyType: POLICY_TYPES.STANDARD, swapValue: 4_000, buyerId: "b1" });
+    const resolution = {
+      swapId: "42",
+      newState: "RESOLVED",
+      resolutionType: RESOLUTION_TYPES.RELEASE,
+      initiatorAmount: 0,
+      counterpartyAmount: 4_000,
+    };
+
+    const [outcome] = processDisputeResolutions([numericPolicy], [resolution]);
+    expect(outcome.swapId).toBe("42");
+    expect(outcome.triggered).toBe(true);
+    expect(outcome.shortfall).toBe(4_000);
+
+    const direct = evaluateDisputePayout(numericPolicy, resolution);
+    expect(direct.triggered).toBe(true);
+    expect(direct.reason).toBeUndefined();
+  });
+});
+
+describe("evaluateDisputePayout with unknown amounts (#1425)", () => {
+  const policy = issuePolicy({
+    swapId: "swap-null-1",
+    policyType: POLICY_TYPES.STANDARD,
+    swapValue: 10_000,
+    buyerId: "buyer-1",
+  });
+  const resolved = (overrides) => ({
+    swapId: policy.swapId,
+    newState: "RESOLVED",
+    resolutionType: "RELEASE",
+    initiatorAmount: null,
+    counterpartyAmount: null,
+    ...overrides,
+  });
+
+  test("records the swap value on issued policies", () => {
+    expect(policy.swapValue).toBe(10_000);
+  });
+
+  test("RELEASE with both amounts unknown treats the full swap value as the shortfall", () => {
+    const outcome = evaluateDisputePayout(policy, resolved({ resolutionType: "RELEASE" }));
+
+    expect(outcome.triggered).toBe(true);
+    expect(outcome.shortfall).toBe(10_000);
+    expect(outcome.claim.status).toBe(CLAIM_STATUSES.APPROVED);
+  });
+
+  test("RELEASE with unknown amounts rejects when the policy has no swap value", () => {
+    const legacyPolicy = { ...policy };
+    delete legacyPolicy.swapValue;
+    const outcome = evaluateDisputePayout(legacyPolicy, resolved({ resolutionType: "RELEASE" }));
+
+    expect(outcome.triggered).toBe(false);
+    expect(outcome.reason).toMatch(/swap value/i);
+  });
+
+  test("REFUND with unknown amounts still means the buyer is whole", () => {
+    const outcome = evaluateDisputePayout(policy, resolved({ resolutionType: "REFUND" }));
+
+    expect(outcome.triggered).toBe(false);
+    expect(outcome.reason).toMatch(/no payout needed/i);
+  });
+
+  test("SPLIT with an unknown amount is rejected as incomplete, not treated as zero", () => {
+    const outcome = evaluateDisputePayout(
+      policy,
+      resolved({ resolutionType: "SPLIT", initiatorAmount: 3_000, counterpartyAmount: null })
+    );
+
+    expect(outcome.triggered).toBe(false);
+    expect(outcome.reason).toMatch(/incomplete/i);
+  });
 });
