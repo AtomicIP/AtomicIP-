@@ -185,6 +185,8 @@ pub enum ContractError {
     InvalidIncrement = 91,
     /// #1356: `withdraw_refund` called with no refund owed.
     NoPendingRefund = 92,
+    /// #1515: `accept_admin` or `cancel_admin_proposal` called with no pending nomination.
+    NoPendingAdmin = 93,
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -426,6 +428,8 @@ pub enum DataKey {
     LiquidityPool(u64),
     /// #1088: Maps (commitment_id, buyer) → IP units the buyer has acquired via pool swaps.
     PoolHoldings(u64, Address),
+    /// #1515: Admin nominated by `set_admin` during a rotation, awaiting `accept_admin`.
+    PendingAdmin,
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -533,13 +537,8 @@ impl AtomicSwap {
             .instance()
             .set(&DataKey::IpRegistry, &ip_registry);
 
-        // Store deployer as the admin
-        env.storage()
-            .persistent()
-            .set(&DataKey::Admin, &deployer);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Admin, 50000, 50000);
+        // Store deployer as the admin (#1515: in both storage slots, see store_admin)
+        Self::store_admin(&env, &deployer);
 
         // #1179: Seed the on-chain interface manifest so future upgrades can
         // validate backward compatibility against the v1 schema.
@@ -2813,10 +2812,7 @@ impl AtomicSwap {
             admin
         } else {
             caller.require_auth();
-            env.storage().persistent().set(&DataKey::Admin, &caller);
-            env.storage()
-                .persistent()
-                .extend_ttl(&DataKey::Admin, LEDGER_BUMP, LEDGER_BUMP);
+            Self::store_admin(&env, &caller);
             caller.clone()
         };
 
@@ -2955,19 +2951,117 @@ impl AtomicSwap {
         page
     }
 
-    /// Set the admin address. Can only be called once (bootstraps the admin).
+    /// Set the admin address.
+    ///
+    /// * **Bootstrap:** while no admin has ever been set, `new_admin` must
+    ///   authorize the call and becomes the admin immediately.
+    /// * **Rotation (#1515):** once an admin exists, only the current admin may
+    ///   call this. It nominates `new_admin`, and rotation completes when that
+    ///   address calls `accept_admin`. Nominating the current admin is a no-op.
+    ///   A new nomination replaces the previous one.
+    ///
+    /// Emits `adm_prop` with the nominee when a rotation is proposed.
     pub fn set_admin(env: Env, new_admin: Address) {
-        new_admin.require_auth();
-        if env.storage().instance().has(&DataKey::Admin) {
-            // Only the existing admin may rotate the admin key.
-            let current: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-            if current != new_admin {
-                env.panic_with_error(Error::from_contract_error(
-                    ContractError::Unauthorized as u32,
-                ));
+        match Self::current_admin(&env) {
+            None => {
+                new_admin.require_auth();
+                Self::store_admin(&env, &new_admin);
+            }
+            Some(current) => {
+                current.require_auth();
+                if new_admin == current {
+                    return;
+                }
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::PendingAdmin, &new_admin);
+                env.storage().persistent().extend_ttl(
+                    &DataKey::PendingAdmin,
+                    50000,
+                    50000,
+                );
+                env.events()
+                    .publish((symbol_short!("adm_prop"),), new_admin);
             }
         }
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
+    }
+
+    /// #1515: Step 2 of an admin rotation. The nominated admin must authorize
+    /// this call, which proves control of the address before admin rights move.
+    ///
+    /// Emits `adm_acc` with the old and new admin.
+    ///
+    /// # Panics
+    ///
+    /// * `NoPendingAdmin` if there is no nomination.
+    pub fn accept_admin(env: Env) {
+        let pending: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| {
+                env.panic_with_error(Error::from_contract_error(
+                    ContractError::NoPendingAdmin as u32,
+                ))
+            });
+        pending.require_auth();
+
+        let old_admin = Self::require_current_admin(&env);
+        Self::store_admin(&env, &pending);
+        env.storage().persistent().remove(&DataKey::PendingAdmin);
+
+        env.events()
+            .publish((symbol_short!("adm_acc"),), (old_admin, pending));
+    }
+
+    /// #1515: The current admin withdraws a pending nomination. Does nothing if
+    /// there is none. Emits `adm_cncl` with the withdrawn nominee when one existed.
+    pub fn cancel_admin_proposal(env: Env) {
+        Self::require_current_admin(&env).require_auth();
+
+        if let Some(nominee) = env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::PendingAdmin)
+        {
+            env.storage().persistent().remove(&DataKey::PendingAdmin);
+            env.events()
+                .publish((symbol_short!("adm_cncl"),), nominee);
+        }
+    }
+
+    /// #1515: The nominated admin awaiting `accept_admin`, if any.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::PendingAdmin)
+    }
+
+    /// The current admin, read from persistent storage first and then from
+    /// instance storage. Every write goes through `store_admin`, so the two
+    /// agree; the fallback only covers state written before that change.
+    fn current_admin(env: &Env) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .or_else(|| env.storage().instance().get(&DataKey::Admin))
+    }
+
+    fn require_current_admin(env: &Env) -> Address {
+        Self::current_admin(env).unwrap_or_else(|| {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::NotInitialized as u32,
+            ))
+        })
+    }
+
+    /// Writes the admin to both storage slots. `validation::require_admin`
+    /// reads instance storage while other admin checks read persistent
+    /// storage, so the two must never diverge.
+    fn store_admin(env: &Env, admin: &Address) {
+        env.storage().persistent().set(&DataKey::Admin, admin);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Admin, 50000, 50000);
+        env.storage().instance().set(&DataKey::Admin, admin);
     }
 
     /// Pause the contract. Only the admin may call this.
@@ -7406,6 +7500,9 @@ mod installment_tests {
 }
 
 // ── #517 & #518: Batch cancellation and fee breakdown tests ─────────────
+
+#[cfg(test)]
+mod admin_rotation_tests;
 
 #[cfg(test)]
 mod batch_enhancement_tests {

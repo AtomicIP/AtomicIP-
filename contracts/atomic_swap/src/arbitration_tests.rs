@@ -116,6 +116,8 @@ mod arbitration_tests {
         let admin = Address::generate(&env);
 
         client.set_admin(&admin);
+
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let swap = client.get_swap(&swap_id).unwrap();
@@ -133,8 +135,11 @@ mod arbitration_tests {
         let admin = Address::generate(&env);
 
         client.set_admin(&admin);
+
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
         // Second call should panic with ArbitratorAlreadySet
+        // (re-nominating the current admin is a no-op, so there is nothing to accept)
         client.set_admin(&admin);
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
     }
@@ -162,6 +167,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
     }
 
@@ -179,6 +185,8 @@ mod arbitration_tests {
         signers.push_back(Address::generate(&env));
 
         client.set_admin(&admin);
+
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
     }
 
@@ -197,6 +205,8 @@ mod arbitration_tests {
         signers.push_back(Address::generate(&env));
 
         client.set_admin(&admin);
+
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
     }
 
@@ -211,6 +221,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0xabu8; 32]);
@@ -233,6 +244,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0xcdu8; 32]);
@@ -256,6 +268,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         // No evidence submitted — should panic with EvidenceRequired.
@@ -272,6 +285,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x11u8; 32]);
@@ -293,6 +307,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x22u8; 32]);
@@ -314,6 +329,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x33u8; 32]);
@@ -334,6 +350,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x44u8; 32]);
@@ -353,6 +370,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x55u8; 32]);
@@ -380,6 +398,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash = BytesN::from_array(&env, &[0x66u8; 32]);
@@ -421,6 +440,7 @@ mod arbitration_tests {
         let signers = committee(&env);
         let admin = Address::generate(&env);
         client.set_admin(&admin);
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let hash1 = BytesN::from_array(&env, &[0x81u8; 32]);
@@ -721,6 +741,8 @@ mod arbitration_tests {
         let admin = Address::generate(&env);
 
         client.set_admin(&admin);
+
+        client.accept_admin();
         client.set_arbitrator(&swap_id, &admin, &signers, &2u32);
 
         let arbitrator = signers.get(0).unwrap();
