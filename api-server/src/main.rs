@@ -1999,4 +1999,39 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    // ── #1527: operational admin endpoints must stay private ─────────────
+
+    #[tokio::test]
+    async fn test_admin_alert_and_lifecycle_reads_require_admin_key() {
+        let app = build_app();
+        for path in ["/v1/admin/alerts", "/v1/admin/commitments/lifecycle"] {
+            let resp = app.clone().oneshot(
+                Request::builder().method("GET").uri(path).body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} must reject unauthenticated reads");
+        }
+    }
+
+    // ── #1528: transfer records are visible only to involved parties ───────
+
+    #[tokio::test]
+    async fn test_transfer_read_denies_non_party() {
+        let app = build_app();
+        let transfer = transfers::create(transfers::CreateTransferRequest {
+            ip_id: 42, from: "GSELLER".to_string(), to: "GBUYER".to_string(), price: 100,
+        }, 1).unwrap();
+        let resp = app.oneshot(Request::builder().method("GET").uri(format!("/v1/transfers/{}", transfer.id))
+            .header("X-Public-Key", "GOUTSIDER").body(Body::empty()).unwrap()).await.unwrap();
+        assert!([StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&resp.status()), "non-party must not read transfer");
+    }
+
+    // ── #1529: portfolio holdings require owner or admin authorization ─────
+
+    #[tokio::test]
+    async fn test_portfolio_reads_require_owner_or_admin() {
+        let app = build_app();
+        let resp = app.oneshot(Request::builder().method("GET").uri("/v1/portfolio/GOWNER").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "unauthenticated portfolio read must be rejected");
+    }
 }

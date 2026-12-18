@@ -489,6 +489,35 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 
+    /// Issue #1530: separate server instances must share replay state. A
+    /// request accepted by one replica must be rejected when replayed at a
+    /// second independently constructed router.
+    #[tokio::test]
+    async fn test_replay_across_two_instances_is_rejected() {
+        use tower::ServiceExt;
+
+        let (signing_key, public_key) = test_keypair(23);
+        let body = b"{}".to_vec();
+        let timestamp = now_secs();
+        let body_hash = hash_body(&body);
+        let nonce = "cross-instance-replay-1530";
+        let signature = generate_signature("POST", "/protected", timestamp, &body_hash, nonce, &signing_key);
+        let build_req = || axum::http::Request::builder()
+            .method("POST").uri("/protected")
+            .header("X-Signature", signature.clone())
+            .header("X-Timestamp", timestamp.to_string())
+            .header("X-Nonce", nonce)
+            .header("X-Public-Key", public_key.clone())
+            .body(axum::body::Body::from(body.clone())).unwrap();
+
+        let first_instance = signed_app();
+        let second_instance = signed_app();
+        let first = first_instance.oneshot(build_req()).await.unwrap();
+        assert_eq!(first.status(), axum::http::StatusCode::OK);
+        let replay = second_instance.oneshot(build_req()).await.unwrap();
+        assert_eq!(replay.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
     /// Issue #1216: a signed request without an `X-Nonce` header is rejected.
     #[tokio::test]
     async fn test_request_missing_nonce_is_rejected() {
