@@ -124,6 +124,10 @@ mod reinstate_tests;
 #[cfg(test)]
 mod ip_expiry_getter_tests;
 
+// #1507: admin-configurable network PoW difficulty with bounds and event
+#[cfg(test)]
+mod pow_difficulty_admin_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -293,6 +297,8 @@ pub enum ContractError {
     IpNotRevoked = 89,
     /// #1505: The IP's commitment hash is now bound to another active IP, so it cannot be reinstated.
     CommitmentHashConflict = 90,
+    /// #1507: `set_pow_difficulty` value is outside `[MIN_POW_DIFFICULTY, MAX_POW_DIFFICULTY]`.
+    PowDifficultyOutOfBounds = 91,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -323,6 +329,13 @@ pub const MAX_METADATA_BYTES: u32 = 1024;
 
 /// #1379: Maximum grace period accepted by `set_ip_expiry` (365 days).
 pub const MAX_GRACE_PERIOD_SECONDS: u64 = 31_536_000;
+
+/// #1507: Lowest network PoW difficulty `set_pow_difficulty` accepts (leading zero bits).
+pub const MIN_POW_DIFFICULTY: u32 = 1;
+
+/// #1507: Highest network PoW difficulty `set_pow_difficulty` accepts. Matches the
+/// 32-bit cap used by `get_ip_strength`, so a higher value would add no strength.
+pub const MAX_POW_DIFFICULTY: u32 = 32;
 
 /// #1382: Reputation score range, matching the atomic-swap contract (0..=100).
 pub const MIN_REPUTATION_SCORE: i64 = 0;
@@ -637,7 +650,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
     "verify_commitment_pow", "verify_ip_merkle_proof", "verify_ownership_challenge", "verify_threshold_signatures",
     "vote_on_dispute",
-    "get_ip_expiry", "is_paused", "pause", "reinstate_ip", "unpause",
+    "get_ip_expiry", "is_paused", "pause", "reinstate_ip", "set_pow_difficulty", "unpause",
 ];
 
 /// Names of every `DataKey` storage-key variant the currently deployed
@@ -3665,6 +3678,40 @@ impl IpRegistry {
             .persistent()
             .get(&DataKey::PowDifficulty)
             .unwrap_or(4u32)
+    }
+
+    /// Set the network-wide PoW difficulty (leading zero bits). Admin-only (#1507).
+    ///
+    /// `new_difficulty` must lie in `[MIN_POW_DIFFICULTY, MAX_POW_DIFFICULTY]`.
+    /// Existing commitments keep the `IpPowDifficulty` they were created under.
+    /// Only `get_pow_difficulty` and `verify_commitment_pow` read the new value.
+    ///
+    /// Emits a `pow_set` event with `(old_difficulty, new_difficulty)`.
+    ///
+    /// # Panics
+    ///
+    /// * `NotInitialized` if no admin is configured
+    /// * Auth error if the admin did not authorize the call
+    /// * `PowDifficultyOutOfBounds` if `new_difficulty` is outside the allowed range
+    pub fn set_pow_difficulty(env: Env, new_difficulty: u32) {
+        Self::require_admin(&env).require_auth();
+
+        if !(MIN_POW_DIFFICULTY..=MAX_POW_DIFFICULTY).contains(&new_difficulty) {
+            panic_with_error!(&env, ContractError::PowDifficultyOutOfBounds);
+        }
+
+        let old_difficulty = Self::get_pow_difficulty(env.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::PowDifficulty, &new_difficulty);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::PowDifficulty, LEDGER_BUMP, LEDGER_BUMP);
+
+        env.events().publish(
+            (symbol_short!("pow_set"),),
+            (old_difficulty, new_difficulty),
+        );
     }
 
     /// Returns the entropy-and-complexity strength score (0–100) for an IP commitment.

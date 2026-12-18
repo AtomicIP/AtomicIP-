@@ -1663,3 +1663,33 @@ pub fn get_ip_expiry(env: Env, ip_id: u64) -> Option<(u64, u64)>
 |---|---|---|
 | `IpNotFound` | 1 | IP does not exist |
 
+### `set_pow_difficulty` (#1507)
+
+Sets the network-wide proof-of-work difficulty (leading zero bits). Used by `get_pow_difficulty` and `verify_commitment_pow`.
+
+#### Signature
+
+```rust
+pub fn set_pow_difficulty(env: Env, new_difficulty: u32)
+```
+
+#### Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `new_difficulty` | `u32` | Must be between `MIN_POW_DIFFICULTY` (1) and `MAX_POW_DIFFICULTY` (32), inclusive |
+
+#### Authorization
+
+Requires authorization from the stored admin.
+
+#### Behavior
+
+Existing commitments keep the `IpPowDifficulty` they were created under. Only new reads of the network value see the change. Emits `pow_set` with `(old_difficulty, new_difficulty)`.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `NotInitialized` | 36 | No admin is configured |
+| `PowDifficultyOutOfBounds` | 91 | `new_difficulty` is outside `[1, 32]` |
