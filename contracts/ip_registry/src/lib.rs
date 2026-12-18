@@ -101,6 +101,9 @@ mod admin_handover_tests;
 #[cfg(test)]
 mod licensee_index_tests;
 
+#[cfg(test)]
+mod archive_unarchive_tests;
+
 // #1367 / #1368 / #1369 / #1370: arbitration voting, finalization and stake ownership
 #[cfg(test)]
 mod arbitration_stake_tests;
@@ -237,6 +240,8 @@ pub enum ContractError {
     InvalidShareTotal = 77,
     /// The commitment has been archived and can no longer be revealed.
     CommitmentArchived = 68,
+    /// #1513: The archive was applied by admin policy and the owner cannot lift it.
+    ArchivePolicyLocked = 88,
     /// Write-once notarization: the IP already has a notary signature.
     AlreadyNotarized = 60,
     /// #1150: Access level must be 1, 2 or 3.
@@ -538,6 +543,9 @@ pub enum DataKey {
     /// #1512: Reverse index — licensee address -> Vec<u64> of IP IDs on which
     /// that address currently holds a license.
     LicenseeIps(Address),
+    /// #1513: Set when an archive was applied by `archive_by_policy`. Such an
+    /// archive cannot be reversed by `unarchive_commitment`.
+    ArchivedByPolicy(u64),
 }
 
 // ── Upgrade Compatibility Manifest (#791) ───────────────────────────────────
@@ -579,7 +587,7 @@ pub struct PendingUpgrade {
 /// Names of every function exported by the currently deployed contract.
 /// Used as the compatibility baseline in `validate_upgrade`.
 const CURRENT_FUNCTIONS: &[&str] = &[
-    "add_co_owner", "add_threshold_signature", "assign_ip_to_category", "batch_commit_ip",
+    "add_co_owner", "add_threshold_signature", "archive_by_policy", "assign_ip_to_category", "batch_commit_ip",
     "batch_commit_ip_anonymous", "batch_delegate_commitment", "batch_escrow_commitments", "batch_renew_ip",
     "batch_stake_commitments", "batch_update_reputation", "batch_verify_commitments", "cancel_batch_escrow",
     "check_expiration_warning", "check_ip_access", "cleanup_expired_ips", "commit_ip",
@@ -605,7 +613,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "rotate_commitment_key", "set_batch_metadata", "set_commitment_compression",
     "set_ip_expiry", "set_ip_suggested_price", "set_notary_public_key", "slash_stake",
     "stake_commitment", "submit_dispute_evidence", "transfer_ip", "transfer_ip_ownership",
-    "unstake", "update_reputation", "upgrade", "validate_category",
+    "unarchive_commitment", "unstake", "update_reputation", "upgrade", "validate_category",
     "cancel_upgrade", "propose_upgrade", "set_upgrade_timelock",
     "propose_admin", "accept_admin", "cancel_admin_proposal", "get_pending_admin",
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
@@ -3695,6 +3703,81 @@ impl IpRegistry {
             .persistent()
             .get(&DataKey::Archived(ip_id))
             .unwrap_or(false)
+    }
+
+    /// #1513: Reverse an owner archive so the commitment is active again.
+    /// Owner-only. A no-op if the commitment is not archived.
+    ///
+    /// # Panics
+    ///
+    /// * `ArchivePolicyLocked` if the archive was applied by `archive_by_policy`.
+    pub fn unarchive_commitment(env: Env, ip_id: u64) {
+        let record = require_ip_exists(&env, ip_id);
+        record.owner.require_auth();
+
+        let archived: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Archived(ip_id))
+            .unwrap_or(false);
+        if !archived {
+            return;
+        }
+
+        let by_policy: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArchivedByPolicy(ip_id))
+            .unwrap_or(false);
+        if by_policy {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::ArchivePolicyLocked as u32,
+            ));
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Archived(ip_id));
+        Self::append_audit_entry(
+            &env,
+            ip_id,
+            symbol_short!("unarchive"),
+            record.owner.clone(),
+        );
+        env.events()
+            .publish((symbol_short!("unarchive"),), (ip_id, record.owner));
+    }
+
+    /// #1513: Archive a commitment under admin policy. Admin-only.
+    ///
+    /// Works like `archive_commitment`, and also marks the archive as applied
+    /// by policy so the owner cannot reverse it with `unarchive_commitment`.
+    /// Applies even when the owner has already archived the commitment.
+    pub fn archive_by_policy(env: Env, ip_id: u64) {
+        let admin = Self::require_admin(&env);
+        admin.require_auth();
+        require_ip_exists(&env, ip_id);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Archived(ip_id), &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Archived(ip_id), LEDGER_BUMP, LEDGER_BUMP);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ArchivedByPolicy(ip_id), &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ArchivedByPolicy(ip_id), LEDGER_BUMP, LEDGER_BUMP);
+        Self::append_audit_entry(
+            &env,
+            ip_id,
+            symbol_short!("arch_pol"),
+            admin.clone(),
+        );
+        env.events()
+            .publish((symbol_short!("arch_pol"),), (ip_id, admin));
     }
 
     /// Retrieve the publicly disclosed partial hash for an IP, if any.
