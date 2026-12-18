@@ -742,6 +742,16 @@ pub struct EscrowLockedEvent {
     pub caller: Address,
 }
 
+/// #1522: Outcome of `lock_escrow`. `AlreadyLocked` is returned when the escrow
+/// was locked before the call, so callers can tell it apart from a new lock.
+/// The `esc_lck` event is published only for `Locked`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowLockOutcome {
+    Locked,
+    AlreadyLocked,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct EscrowDisputeResolvedEvent {

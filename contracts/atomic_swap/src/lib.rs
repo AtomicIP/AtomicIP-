@@ -5621,8 +5621,12 @@ impl AtomicSwap {
     /// #1087: Dispute trigger. The buyer or seller locks an escrow-mode swap in
     /// `Accepted` state. While locked, buyer releases return `false` and
     /// `escrow_withdraw` panics until an admin resolves the dispute via
-    /// `resolve_escrow_dispute`. Returns `false` if the escrow was already locked.
-    pub fn lock_escrow(env: Env, swap_id: u64, caller: Address) -> bool {
+    /// `resolve_escrow_dispute`.
+    ///
+    /// #1522: Returns `EscrowLockOutcome::Locked` when this call takes the lock,
+    /// and `EscrowLockOutcome::AlreadyLocked` when it was already locked. The
+    /// `esc_lck` event is published only on the `Locked` transition.
+    pub fn lock_escrow(env: Env, swap_id: u64, caller: Address) -> EscrowLockOutcome {
         let swap = require_swap_exists(&env, swap_id);
         caller.require_auth();
         require_seller_or_buyer(&env, &caller, &swap);
@@ -5630,7 +5634,7 @@ impl AtomicSwap {
         require_swap_status(&env, &swap, SwapStatus::Accepted, ContractError::NotAccepted);
 
         if Self::is_escrow_locked(&env, swap_id) {
-            return false;
+            return EscrowLockOutcome::AlreadyLocked;
         }
 
         env.storage()
@@ -5646,7 +5650,7 @@ impl AtomicSwap {
             (soroban_sdk::symbol_short!("esc_lck"),),
             EscrowLockedEvent { swap_id, caller },
         );
-        true
+        EscrowLockOutcome::Locked
     }
 
     /// #1087: Admin resolves an escrow dispute.
