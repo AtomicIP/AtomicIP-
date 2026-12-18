@@ -287,4 +287,33 @@ mod tests {
     fn unknown_transfer_is_not_found() {
         assert_eq!(validate(u64::MAX), Err(TransferError::NotFound(u64::MAX)));
     }
+
+    #[test]
+    fn transfer_ids_do_not_collide_across_processes() {
+        const PROBE: &str = "ATOMICIP_TRANSFER_ID_PROCESS_PROBE";
+
+        if std::env::var_os(PROBE).is_some() {
+            let transfer = create(request(10), 1).expect("probe transfer should be created");
+            println!("TRANSFER_ID={}", transfer.id);
+            return;
+        }
+
+        fn id_from_fresh_process(probe: &str) -> u64 {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                .args(["--exact", "transfers::tests::transfer_ids_do_not_collide_across_processes", "--nocapture"])
+                .env(probe, "1")
+                .output()
+                .expect("child test process should start");
+            assert!(output.status.success(), "child test process failed: {}", String::from_utf8_lossy(&output.stderr));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("TRANSFER_ID=")?.parse().ok())
+                .expect("child process should print its generated transfer ID")
+        }
+
+        let first = id_from_fresh_process(PROBE);
+        let second = id_from_fresh_process(PROBE);
+        assert_ne!(first, second, "independent processes must not generate colliding transfer IDs");
+    }
 }
