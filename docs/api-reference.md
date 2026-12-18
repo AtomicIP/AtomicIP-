@@ -1586,3 +1586,14 @@ Soroban smart contract RPC operations (read calls, simulation, ledger entry quer
 - **Queue Capacity (`max_queue_size`, default: 1000):** Maximum total depth of queued plus active requests. When this threshold is exceeded, additional incoming requests are immediately rejected with **HTTP 503 Service Unavailable**.
 - **Request Timeout (`request_timeout`, default: 30s):** Maximum time a request is permitted to wait in the queue for a concurrency slot. If the timeout expires before a slot becomes available, the server returns **HTTP 408 Request Timeout**.
 - **Client Backoff & Retry Strategy:** Clients receiving `503 Service Unavailable` or `408 Request Timeout` should apply exponential backoff with randomized jitter before retrying.
+
+---
+
+## Atomic Swap: Supported-Token Errors
+
+`remove_supported_token` (admin only) reports each refusal with a dedicated error code.
+
+| Error | Code | Description |
+|---|---|---|
+| `TokenRemovalUnsupported` | 93 | Removal of a non-default supported token is not implemented yet. The token stays enabled. |
+| `CannotRemoveDefaultToken` | 94 | The default token cannot be removed. The token stays enabled. |

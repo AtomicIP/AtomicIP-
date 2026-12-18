@@ -335,6 +335,8 @@ pub fn build_v1_schema(env: &Env) -> ContractSchema {
     e!("HashlockNotMet",                        69);
     e!("TimelockExpired",                       70);
     e!("InvalidReputationPenalty",               83);
+    e!("TokenRemovalUnsupported",               93);
+    e!("CannotRemoveDefaultToken",              94);
 
     let mut storage_keys: Vec<String> = Vec::new(env);
 
