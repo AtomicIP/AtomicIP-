@@ -102,6 +102,22 @@ mod admin_handover_tests;
 #[cfg(test)]
 mod arbitration_stake_tests;
 
+// #1508: paginated reads for IP access grants
+#[cfg(test)]
+mod access_grant_pagination_tests;
+
+// #1509: paginated reads for the notary list
+#[cfg(test)]
+mod notary_list_pagination_tests;
+
+// #1510: owner-scoped search over commitment metadata tags
+#[cfg(test)]
+mod owner_metadata_search_tests;
+
+// #1511: per-depositor index of active batch escrows
+#[cfg(test)]
+mod escrow_depositor_index_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -362,6 +378,20 @@ pub const MAX_ANON_BATCH_COMMIT: u32 = MAX_BATCH_COMMIT;
 /// #1160: Maximum anonymous commitments accepted per ledger across all callers.
 pub const MAX_ANON_COMMITS_PER_LEDGER: u32 = 500;
 
+/// #1508: Maximum number of access grants returned by one
+/// `get_ip_access_grants_page` call. A requested `limit` of 0 or above this
+/// value is clamped to it.
+pub const MAX_ACCESS_GRANTS_PAGE: u32 = 100;
+
+/// #1509: Maximum number of notary addresses returned by one `list_notaries_page`
+/// call. A requested `limit` of 0 or above this value is clamped to it.
+pub const MAX_NOTARY_PAGE: u32 = 100;
+
+/// #1511: Maximum number of escrow records returned by one
+/// `list_escrows_by_depositor` call. A requested `limit` of 0 or above this
+/// value is clamped to it.
+pub const MAX_ESCROW_PAGE: u32 = 100;
+
 fn commitment_hash(
     env: &Env,
     secret: &BytesN<32>,
@@ -472,6 +502,8 @@ pub enum DataKey {
     EncryptedCommitment(u64),
     // Issue #465: Batch escrow — keyed by escrow_id (sha256 of ip_ids + timestamp)
     BatchEscrow(BytesN<32>),
+    // Issue #1511: IDs of a depositor's still-active batch escrows, in creation order
+    DepositorEscrows(Address),
     // Issue #811: TTL (in seconds) for ownership challenges
     ChallengeTtl,
     // Issue #812: Cached Merkle root for an owner's commitment set; None = stale
@@ -2539,6 +2571,8 @@ impl IpRegistry {
             LEDGER_BUMP,
         );
 
+        Self::index_depositor_escrow(&env, &depositor, &escrow_id);
+
         env.events().publish(
             (symbol_short!("escrow"), depositor),
             (escrow_id.clone(), ip_ids.len()),
@@ -2556,6 +2590,87 @@ impl IpRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::BatchEscrow(escrow_id))
+    }
+
+    /// List one page of a depositor's active batch escrows (#1511).
+    ///
+    /// Only escrows still in `Active` status are listed: an escrow is added to the
+    /// depositor's index when created and removed when it is released or
+    /// cancelled. Records are returned in creation order, starting at index
+    /// `start`. At most `limit` records are returned; `limit` is capped at
+    /// `MAX_ESCROW_PAGE` (100), and a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec.
+    pub fn list_escrows_by_depositor(
+        env: Env,
+        depositor: Address,
+        start: u32,
+        limit: u32,
+    ) -> Vec<EscrowRecord> {
+        let ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DepositorEscrows(depositor))
+            .unwrap_or(Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_ESCROW_PAGE {
+            MAX_ESCROW_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(ids.len());
+
+        let mut page = Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(id) = ids.get(i) {
+                if let Some(record) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, EscrowRecord>(&DataKey::BatchEscrow(id))
+                {
+                    page.push_back(record);
+                }
+            }
+            i += 1;
+        }
+        page
+    }
+
+    /// #1511: Append an escrow ID to its depositor's active-escrow index.
+    fn index_depositor_escrow(env: &Env, depositor: &Address, escrow_id: &BytesN<32>) {
+        let key = DataKey::DepositorEscrows(depositor.clone());
+        let mut ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+        ids.push_back(escrow_id.clone());
+        env.storage().persistent().set(&key, &ids);
+        env.storage().persistent().extend_ttl(&key, LEDGER_BUMP, LEDGER_BUMP);
+    }
+
+    /// #1511: Remove an escrow ID from its depositor's index once the escrow is
+    /// no longer active (released or cancelled). Order of the other IDs is kept.
+    fn unindex_depositor_escrow(env: &Env, depositor: &Address, escrow_id: &BytesN<32>) {
+        let key = DataKey::DepositorEscrows(depositor.clone());
+        let Some(ids) = env.storage().persistent().get::<_, Vec<BytesN<32>>>(&key) else {
+            return;
+        };
+
+        let mut remaining = Vec::new(env);
+        for id in ids.iter() {
+            if id != *escrow_id {
+                remaining.push_back(id);
+            }
+        }
+
+        if remaining.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            env.storage().persistent().extend_ttl(&key, LEDGER_BUMP, LEDGER_BUMP);
+        }
     }
 
     /// Release escrowed IPs to the beneficiary.
@@ -2592,6 +2707,7 @@ impl IpRegistry {
             LEDGER_BUMP,
             LEDGER_BUMP,
         );
+        Self::unindex_depositor_escrow(&env, &escrow.depositor, &escrow_id);
 
         env.events().publish(
             (symbol_short!("esc_rel"), escrow.depositor.clone()),
@@ -2632,6 +2748,7 @@ impl IpRegistry {
             LEDGER_BUMP,
             LEDGER_BUMP,
         );
+        Self::unindex_depositor_escrow(&env, &escrow.depositor, &escrow_id);
 
         env.events().publish(
             (symbol_short!("esc_cnl"), escrow.depositor.clone()),
@@ -4763,12 +4880,55 @@ impl IpRegistry {
     }
 
     /// Get all access grants for an IP.
+    ///
+    /// **Unbounded:** returns every grant in one value, so the result size and
+    /// read cost grow with the number of grants on the IP. Use
+    /// `get_ip_access_grants_page` when the grant set may be large.
     pub fn get_ip_access_grants(env: Env, ip_id: u64) -> Vec<IpAccessGrant> {
         require_ip_exists(&env, ip_id);
         env.storage()
             .persistent()
             .get(&DataKey::IpAccessGrants(ip_id))
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// Get one page of access grants for an IP (#1508).
+    ///
+    /// Grants are returned in the order they were first granted, starting at
+    /// index `start`. At most `limit` grants are returned, and `limit` is capped
+    /// at `MAX_ACCESS_GRANTS_PAGE` (100); a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec. A page shorter than the
+    /// requested size means there are no further grants.
+    pub fn get_ip_access_grants_page(
+        env: Env,
+        ip_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Vec<IpAccessGrant> {
+        require_ip_exists(&env, ip_id);
+        let grants: Vec<IpAccessGrant> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::IpAccessGrants(ip_id))
+            .unwrap_or(Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_ACCESS_GRANTS_PAGE {
+            MAX_ACCESS_GRANTS_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(grants.len());
+
+        let mut page = Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(grant) = grants.get(i) {
+                page.push_back(grant);
+            }
+            i += 1;
+        }
+        page
     }
 
     /// Check whether `grantee` has at least `required_level` access to `ip_id`.
@@ -8323,6 +8483,32 @@ impl IpRegistry {
         metadata::search_by_metadata(&env, tag_hash, offset, limit)
     }
 
+    /// #1510: Search the caller's own commitments by metadata tag.
+    ///
+    /// Unlike `search_commitment_metadata`, this is owner-scoped: it only returns
+    /// IPs whose owner is `owner`, so one owner cannot see another owner's
+    /// metadata matches. The caller must authorize as `owner`.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment
+    /// * `owner` - The owner searching their own commitments (must authorize)
+    /// * `tag_hash` - SHA256 hash of the tag string to search for
+    /// * `offset` - Starting index in the owner's matches (pagination)
+    /// * `limit` - Maximum number of results per page (capped at 100)
+    ///
+    /// # Returns
+    /// MetadataSearchResult covering only the owner's matching IPs
+    pub fn search_my_commitment_metadata(
+        env: Env,
+        owner: Address,
+        tag_hash: BytesN<32>,
+        offset: u32,
+        limit: u32,
+    ) -> types::MetadataSearchResult {
+        owner.require_auth();
+        metadata::search_by_metadata_for_owner(&env, &owner, tag_hash, offset, limit)
+    }
+
     /// Issue #973: Retrieve encrypted metadata for a specific commitment.
     ///
     /// # Arguments
@@ -8900,11 +9086,48 @@ impl IpRegistry {
     }
 
     /// List all registered notaries.
+    ///
+    /// **Unbounded:** returns the whole list in one value. `register_notary` is
+    /// open to any account, so the result can grow without limit. Use
+    /// `list_notaries_page` to read it in bounded pages.
     pub fn list_notaries(env: Env) -> soroban_sdk::Vec<Address> {
         env.storage()
             .persistent()
             .get(&DataKey::NotaryList)
             .unwrap_or(soroban_sdk::Vec::new(&env))
+    }
+
+    /// List one page of registered notaries (#1509).
+    ///
+    /// Notaries are returned in registration order, starting at index `start`.
+    /// At most `limit` addresses are returned; `limit` is capped at
+    /// `MAX_NOTARY_PAGE` (100), and a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec. A page shorter than the
+    /// requested size means there are no further notaries.
+    pub fn list_notaries_page(env: Env, start: u32, limit: u32) -> soroban_sdk::Vec<Address> {
+        let notaries: soroban_sdk::Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NotaryList)
+            .unwrap_or(soroban_sdk::Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_NOTARY_PAGE {
+            MAX_NOTARY_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(notaries.len());
+
+        let mut page = soroban_sdk::Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(notary) = notaries.get(i) {
+                page.push_back(notary);
+            }
+            i += 1;
+        }
+        page
     }
 
     // ── Issue #1071: Commitment Proof of Non-Existence ────────────────────────
