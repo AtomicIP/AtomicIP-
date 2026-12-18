@@ -106,17 +106,22 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!beneficiaryId) throw new TypeError("beneficiaryId is required.");
 
+  // maxAmount is a cumulative cap on the total settled in this call. An entry
+  // that would exceed the remaining budget is skipped, not treated as the end
+  // of the ledger, so smaller later entries can still be settled (#1455).
   const maxAmount = options.maxAmount ?? Infinity;
+  let remaining = maxAmount;
   const paid = [];
 
   for (const entry of ledger) {
     if (entry.beneficiaryId !== beneficiaryId) continue;
     if (entry.status !== "PENDING") continue;
-    if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
+    if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
     entry.paidAt = new Date().toISOString();
     paid.push(entry);
+    remaining -= entry.amount;
   }
 
   return { paid, totalPaid: paid.reduce((s, e) => s + e.amount, 0) };

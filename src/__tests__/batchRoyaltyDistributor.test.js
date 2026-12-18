@@ -361,11 +361,12 @@ describe("settleBeneficiaryPayouts — settlement logic", () => {
     expect(result.paid).toHaveLength(1);
   });
 
-  test("stops settling when maxAmount would be exceeded", () => {
+  test("cap is cumulative: second entry is skipped when the running total would exceed maxAmount", () => {
     const ledgerCopy = JSON.parse(JSON.stringify(ledger));
     const result = settleBeneficiaryPayouts(ledgerCopy, "b1", { maxAmount: 250 });
-    // Should settle first (100) and second (200) but not both if total exceeds
-    expect(result.totalPaid).toBe(300); // actually both fit
+    // 100 fits, then 100 + 200 = 300 exceeds 250, so the 200 entry is skipped (#1455)
+    expect(result.totalPaid).toBe(100);
+    expect(result.paid).toHaveLength(1);
   });
 
   test("returns empty paid array if no matching pending entries", () => {
@@ -379,6 +380,32 @@ describe("settleBeneficiaryPayouts — settlement logic", () => {
     const result = settleBeneficiaryPayouts([], "b1");
     expect(result.paid).toHaveLength(0);
     expect(result.totalPaid).toBe(0);
+  });
+});
+
+describe("settleBeneficiaryPayouts — cumulative cap (#1455)", () => {
+  test("total paid never exceeds maxAmount", () => {
+    const ledger = [100, 100, 100, 100].map((amount) => ({
+      beneficiaryId: "b1",
+      amount,
+      status: "PENDING",
+    }));
+    const result = settleBeneficiaryPayouts(ledger, "b1", { maxAmount: 250 });
+    expect(result.totalPaid).toBeLessThanOrEqual(250);
+    expect(result.totalPaid).toBe(200);
+    expect(result.paid).toHaveLength(2);
+  });
+
+  test("an oversized entry does not stop settlement of smaller later entries", () => {
+    const ledger = [
+      { beneficiaryId: "b1", amount: 500, status: "PENDING" },
+      { beneficiaryId: "b1", amount: 100, status: "PENDING" },
+      { beneficiaryId: "b1", amount: 100, status: "PENDING" },
+    ];
+    const result = settleBeneficiaryPayouts(ledger, "b1", { maxAmount: 250 });
+    expect(result.totalPaid).toBe(200);
+    expect(result.paid.map((e) => e.amount)).toEqual([100, 100]);
+    expect(ledger[0].status).toBe("PENDING");
   });
 });
 

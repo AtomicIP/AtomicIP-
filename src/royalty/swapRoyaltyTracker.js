@@ -77,13 +77,14 @@ function processPayouts(ledger, beneficiaryId, options = {}) {
   if (!beneficiaryId) throw new TypeError("beneficiaryId is required.");
   const maxAmount = options.maxAmount ?? Infinity;
 
+  // Cumulative cap: skip (don't stop at) entries that exceed the remaining budget (#1455).
   let remaining = maxAmount;
   const paid = [];
 
   for (const entry of ledger) {
     if (entry.beneficiaryId !== beneficiaryId) continue;
     if (entry.status !== "PENDING") continue;
-    if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
+    if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
     entry.paidAt = new Date().toISOString();
