@@ -33,6 +33,30 @@ describe("extendBatchExpiry — validation", () => {
       extendBatchExpiry([pendingSwap("a")], MAX_EXTENSION_MS + 1, { now: NOW })
     ).toThrow(RangeError);
   });
+  test("rejects extension of a PENDING swap whose expiresAt is in the past", () => {
+    const stale = pendingSwap("past1", -ONE_HOUR);
+    const result = extendBatchExpiry([stale], ONE_DAY, { now: NOW });
+    expect(result.extendedCount).toBe(0);
+    expect(result.failedCount).toBe(1);
+    expect(result.errors[0].swapId).toBe("past1");
+    expect(result.errors[0].error).toMatch(/already expired/);
+  });
+
+  test("rejects extension when expiresAt equals now", () => {
+    const boundary = pendingSwap("edge1", 0);
+    const result = extendBatchExpiry([boundary], ONE_DAY, { now: NOW });
+    expect(result.extendedCount).toBe(0);
+    expect(result.errors[0].swapId).toBe("edge1");
+  });
+
+  test("does not revive an expired swap in a mixed batch", () => {
+    const swaps = [pendingSwap("ok1"), pendingSwap("stale2", -ONE_DAY)];
+    const result = extendBatchExpiry(swaps, ONE_HOUR, { now: NOW });
+    expect(result.extendedCount).toBe(1);
+    expect(result.results[0].swapId).toBe("ok1");
+    expect(result.errors[0].swapId).toBe("stale2");
+  });
+
   test("records error for non-extendable state", () => {
     const expired = { swapId: "ex1", state: "EXPIRED", expiresAt: new Date(NOW - ONE_DAY).toISOString() };
     const result = extendBatchExpiry([expired], ONE_HOUR, { now: NOW });
