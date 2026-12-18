@@ -110,6 +110,10 @@ mod access_grant_pagination_tests;
 #[cfg(test)]
 mod notary_list_pagination_tests;
 
+// #1510: owner-scoped search over commitment metadata tags
+#[cfg(test)]
+mod owner_metadata_search_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -8381,6 +8385,32 @@ impl IpRegistry {
         limit: u32,
     ) -> types::MetadataSearchResult {
         metadata::search_by_metadata(&env, tag_hash, offset, limit)
+    }
+
+    /// #1510: Search the caller's own commitments by metadata tag.
+    ///
+    /// Unlike `search_commitment_metadata`, this is owner-scoped: it only returns
+    /// IPs whose owner is `owner`, so one owner cannot see another owner's
+    /// metadata matches. The caller must authorize as `owner`.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment
+    /// * `owner` - The owner searching their own commitments (must authorize)
+    /// * `tag_hash` - SHA256 hash of the tag string to search for
+    /// * `offset` - Starting index in the owner's matches (pagination)
+    /// * `limit` - Maximum number of results per page (capped at 100)
+    ///
+    /// # Returns
+    /// MetadataSearchResult covering only the owner's matching IPs
+    pub fn search_my_commitment_metadata(
+        env: Env,
+        owner: Address,
+        tag_hash: BytesN<32>,
+        offset: u32,
+        limit: u32,
+    ) -> types::MetadataSearchResult {
+        owner.require_auth();
+        metadata::search_by_metadata_for_owner(&env, &owner, tag_hash, offset, limit)
     }
 
     /// Issue #973: Retrieve encrypted metadata for a specific commitment.

@@ -6,10 +6,10 @@
 
 use crate::types::{
     DataKey, EncryptedField, EncryptedMetadataInfo, EncryptedMetadataRecord, IpMetadata,
-    MetadataSearchResult,
+    IpRecord, MetadataSearchResult,
 };
 use crate::types::LEDGER_BUMP;
-use soroban_sdk::{Bytes, BytesN, Env, Map, Symbol, Vec};
+use soroban_sdk::{Address, Bytes, BytesN, Env, Map, Symbol, Vec};
 
 /// Maximum number of results per search page
 pub const MAX_SEARCH_RESULTS: u32 = 100;
@@ -113,15 +113,77 @@ pub fn search_by_metadata(
         .get(&key)
         .unwrap_or_else(|| Vec::new(env));
 
+    paginate_ids(env, &tag_hash, &ip_ids, offset, limit)
+}
+
+/// Search for commitments by tag, restricted to IPs owned by `owner` (#1510).
+///
+/// Owner filtering happens before pagination, so `total_count` and the pages
+/// only cover the caller's own matches. Results are bounded by the number of IPs
+/// tagged with `tag_hash`, not by the caller's total commitments.
+///
+/// # Arguments
+/// * `env` - Soroban environment
+/// * `owner` - Owner whose commitments should be searched
+/// * `tag_hash` - SHA256 hash of the tag string to search for
+/// * `offset` - Starting index in the owner's matches
+/// * `limit` - Maximum number of results (capped at MAX_SEARCH_RESULTS)
+pub fn search_by_metadata_for_owner(
+    env: &Env,
+    owner: &Address,
+    tag_hash: BytesN<32>,
+    offset: u32,
+    limit: u32,
+) -> MetadataSearchResult {
+    let key = DataKey::MetadataTagIndex(tag_hash.clone());
+    let tagged: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+
+    let mut owned = Vec::new(env);
+    for ip_id in tagged.iter() {
+        if let Some(record) = env
+            .storage()
+            .persistent()
+            .get::<_, IpRecord>(&DataKey::IpRecord(ip_id))
+        {
+            if record.owner == *owner {
+                owned.push_back(ip_id);
+            }
+        }
+    }
+
+    paginate_ids(env, &tag_hash, &owned, offset, limit)
+}
+
+/// Apply offset/limit to a list of matching IP IDs and build the search result.
+fn paginate_ids(
+    env: &Env,
+    tag_hash: &BytesN<32>,
+    ip_ids: &Vec<u64>,
+    offset: u32,
+    limit: u32,
+) -> MetadataSearchResult {
+    let limit = if limit > MAX_SEARCH_RESULTS {
+        MAX_SEARCH_RESULTS
+    } else if limit == 0 {
+        MAX_SEARCH_RESULTS
+    } else {
+        limit
+    };
+
     let total_count = ip_ids.len() as u32;
 
-    // Calculate pagination
+    // Calculate pagination (usize arithmetic avoids u32 overflow on large offsets)
+    let len = ip_ids.len() as usize;
     let start = offset as usize;
-    let end = ((offset + limit) as usize).min(ip_ids.len() as usize);
+    let end = (start + limit as usize).min(len);
 
     let mut result_ids = Vec::new(env);
 
-    if start < ip_ids.len() as usize {
+    if start < len {
         for i in start..end {
             if let Some(ip_id) = ip_ids.get(i as u32) {
                 result_ids.push_back(ip_id);
@@ -130,7 +192,7 @@ pub fn search_by_metadata(
     }
 
     // Determine if there are more results
-    let next_cursor = if end < ip_ids.len() as usize {
+    let next_cursor = if end < len {
         // Store cursor as hash of (tag_hash || offset)
         let mut cursor_bytes = Bytes::new(env);
         cursor_bytes.append(&Bytes::from(tag_hash.clone()));
