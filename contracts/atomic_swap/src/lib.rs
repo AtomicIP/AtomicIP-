@@ -48,6 +48,9 @@ pub use types::*;
 mod validation;
 #[cfg(test)]
 mod protocol_config_tests;
+
+#[cfg(test)]
+mod batch_dependency_cycle_tests;
 use multi_currency::{MultiCurrencyConfig, SupportedToken, TokenMetadata};
 use price_oracle::{
     fetch_oracle_price_with_staleness_check, load_oracle_config, store_oracle_config,
@@ -7010,41 +7013,8 @@ impl AtomicSwap {
             ));
         }
 
-        let mut remaining = swap_ids.clone();
-        let mut ordered = Vec::new(&env);
-        while !remaining.is_empty() {
-            let mut selected = None;
-            for i in 0..remaining.len() {
-                let candidate = remaining.get(i).unwrap();
-                let original_index = swap_ids.iter().position(|id| id == candidate).unwrap();
-                let mut ready = true;
-                for dependency in dependencies.get(original_index as u32).unwrap().iter() {
-                    if remaining.iter().any(|id| id == dependency) {
-                        ready = false;
-                        break;
-                    }
-                    let record = require_swap_exists(&env, dependency);
-                    if record.status != SwapStatus::Completed {
-                        ready = false;
-                        break;
-                    }
-                }
-                if ready {
-                    selected = Some(i);
-                    break;
-                }
-            }
-
-            if let Some(index) = selected {
-                let swap_id = remaining.get(index).unwrap();
-                ordered.push_back(swap_id);
-                remaining.remove(index);
-            } else {
-                env.panic_with_error(Error::from_contract_error(
-                    ContractError::BatchDependencyNotMet as u32,
-                ));
-            }
-        }
+        // #1518: validate and order before any swap is touched.
+        let ordered = Self::order_batch_dependencies(&env, &swap_ids, &dependencies);
 
         for i in 0..swap_ids.len() {
             let swap_id = swap_ids.get(i).unwrap();
@@ -7060,6 +7030,85 @@ impl AtomicSwap {
         }
 
         Self::execute_batch_swaps_ordered(&env, ordered, atomic)
+    }
+
+    /// #1518: Order `swap_ids` so every swap runs after all of its dependencies.
+    ///
+    /// Validated in full before any swap executes:
+    /// - a dependency that is not in `swap_ids` is rejected with
+    ///   `BatchDependencyOutOfBatch`, since its state cannot be ordered here;
+    /// - a dependency cycle, including a swap that depends on itself, is rejected
+    ///   with `BatchDependencyCycle`.
+    ///
+    /// Kahn-style: each pass emits every swap whose dependencies were already
+    /// emitted. A pass that emits nothing while swaps remain means each remaining
+    /// swap waits on another remaining swap, which is a cycle.
+    fn order_batch_dependencies(
+        env: &Env,
+        swap_ids: &Vec<u64>,
+        dependencies: &Vec<Vec<u64>>,
+    ) -> Vec<u64> {
+        let len = swap_ids.len();
+
+        // Resolve every dependency ID to its batch index once, rejecting unknowns.
+        let mut dep_indices: Vec<Vec<u32>> = Vec::new(env);
+        for i in 0..len {
+            let mut indices: Vec<u32> = Vec::new(env);
+            for dependency in dependencies.get(i).unwrap().iter() {
+                match Self::batch_index_of(swap_ids, dependency) {
+                    Some(index) => indices.push_back(index),
+                    None => env.panic_with_error(Error::from_contract_error(
+                        ContractError::BatchDependencyOutOfBatch as u32,
+                    )),
+                }
+            }
+            dep_indices.push_back(indices);
+        }
+
+        let mut done: Vec<bool> = Vec::new(env);
+        for _ in 0..len {
+            done.push_back(false);
+        }
+        let mut ordered: Vec<u64> = Vec::new(env);
+
+        while ordered.len() < len {
+            let mut progressed = false;
+            for i in 0..len {
+                if done.get(i).unwrap() {
+                    continue;
+                }
+                let mut ready = true;
+                for dep in dep_indices.get(i).unwrap().iter() {
+                    if !done.get(dep).unwrap() {
+                        ready = false;
+                        break;
+                    }
+                }
+                if ready {
+                    done.set(i, true);
+                    ordered.push_back(swap_ids.get(i).unwrap());
+                    progressed = true;
+                }
+            }
+
+            if !progressed {
+                env.panic_with_error(Error::from_contract_error(
+                    ContractError::BatchDependencyCycle as u32,
+                ));
+            }
+        }
+
+        ordered
+    }
+
+    /// Position of `id` within the batch, or `None` if it is not part of it.
+    fn batch_index_of(swap_ids: &Vec<u64>, id: u64) -> Option<u32> {
+        for j in 0..swap_ids.len() {
+            if swap_ids.get(j).unwrap() == id {
+                return Some(j);
+            }
+        }
+        None
     }
 
     fn execute_batch_swaps_ordered(env: &Env, swap_ids: Vec<u64>, atomic: bool) -> Vec<bool> {
