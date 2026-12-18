@@ -52,4 +52,20 @@ mod supported_token_tests {
             .get_supported_tokens()
             .contains(SupportedToken::EURC));
     }
+
+    /// #1521: removing the default token reports a dedicated error, not an
+    /// upgrade error, so monitors can tell it apart from an authorization failure.
+    #[test]
+    fn test_remove_default_token_returns_dedicated_error() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+
+        let err = client
+            .try_remove_supported_token(&admin, &SupportedToken::XLM)
+            .unwrap_err()
+            .unwrap();
+
+        assert_eq!(err, ContractError::CannotRemoveDefaultToken);
+        assert!(client.is_token_supported(&SupportedToken::XLM));
+    }
 }

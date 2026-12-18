@@ -1596,3 +1596,4 @@ Soroban smart contract RPC operations (read calls, simulation, ledger entry quer
 | Error | Code | Description |
 |---|---|---|
 | `TokenRemovalUnsupported` | 93 | Removal of a non-default supported token is not implemented yet. The token stays enabled. |
+| `CannotRemoveDefaultToken` | 94 | The default token cannot be removed. The token stays enabled. |

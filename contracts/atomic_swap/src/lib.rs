@@ -191,6 +191,9 @@ pub enum ContractError {
     /// Removal needs an in-flight swap index per token, which does not exist,
     /// so the call is refused instead of reporting a silent success.
     TokenRemovalUnsupported = 93,
+    /// #1521: `remove_supported_token` was asked to remove the default token.
+    /// Distinct from `UnauthorizedUpg`, which describes an upgrade failure.
+    CannotRemoveDefaultToken = 94,
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -3104,9 +3107,9 @@ impl AtomicSwap {
             .get(&DataKey::MultiCurrencyConfig)
             .ok_or(ContractError::SwapNotFound)?;
 
-        // Cannot remove the default token.
+        // #1521: the default token cannot be removed.
         if config.default_token == token {
-            return Err(ContractError::UnauthorizedUpg);
+            return Err(ContractError::CannotRemoveDefaultToken);
         }
 
         // #1520: Removal of non-default tokens is not implemented. Swaps record
