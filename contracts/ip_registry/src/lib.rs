@@ -114,6 +114,10 @@ mod notary_list_pagination_tests;
 #[cfg(test)]
 mod owner_metadata_search_tests;
 
+// #1511: per-depositor index of active batch escrows
+#[cfg(test)]
+mod escrow_depositor_index_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -383,6 +387,11 @@ pub const MAX_ACCESS_GRANTS_PAGE: u32 = 100;
 /// call. A requested `limit` of 0 or above this value is clamped to it.
 pub const MAX_NOTARY_PAGE: u32 = 100;
 
+/// #1511: Maximum number of escrow records returned by one
+/// `list_escrows_by_depositor` call. A requested `limit` of 0 or above this
+/// value is clamped to it.
+pub const MAX_ESCROW_PAGE: u32 = 100;
+
 fn commitment_hash(
     env: &Env,
     secret: &BytesN<32>,
@@ -493,6 +502,8 @@ pub enum DataKey {
     EncryptedCommitment(u64),
     // Issue #465: Batch escrow — keyed by escrow_id (sha256 of ip_ids + timestamp)
     BatchEscrow(BytesN<32>),
+    // Issue #1511: IDs of a depositor's still-active batch escrows, in creation order
+    DepositorEscrows(Address),
     // Issue #811: TTL (in seconds) for ownership challenges
     ChallengeTtl,
     // Issue #812: Cached Merkle root for an owner's commitment set; None = stale
@@ -2560,6 +2571,8 @@ impl IpRegistry {
             LEDGER_BUMP,
         );
 
+        Self::index_depositor_escrow(&env, &depositor, &escrow_id);
+
         env.events().publish(
             (symbol_short!("escrow"), depositor),
             (escrow_id.clone(), ip_ids.len()),
@@ -2577,6 +2590,87 @@ impl IpRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::BatchEscrow(escrow_id))
+    }
+
+    /// List one page of a depositor's active batch escrows (#1511).
+    ///
+    /// Only escrows still in `Active` status are listed: an escrow is added to the
+    /// depositor's index when created and removed when it is released or
+    /// cancelled. Records are returned in creation order, starting at index
+    /// `start`. At most `limit` records are returned; `limit` is capped at
+    /// `MAX_ESCROW_PAGE` (100), and a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec.
+    pub fn list_escrows_by_depositor(
+        env: Env,
+        depositor: Address,
+        start: u32,
+        limit: u32,
+    ) -> Vec<EscrowRecord> {
+        let ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DepositorEscrows(depositor))
+            .unwrap_or(Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_ESCROW_PAGE {
+            MAX_ESCROW_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(ids.len());
+
+        let mut page = Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(id) = ids.get(i) {
+                if let Some(record) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, EscrowRecord>(&DataKey::BatchEscrow(id))
+                {
+                    page.push_back(record);
+                }
+            }
+            i += 1;
+        }
+        page
+    }
+
+    /// #1511: Append an escrow ID to its depositor's active-escrow index.
+    fn index_depositor_escrow(env: &Env, depositor: &Address, escrow_id: &BytesN<32>) {
+        let key = DataKey::DepositorEscrows(depositor.clone());
+        let mut ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+        ids.push_back(escrow_id.clone());
+        env.storage().persistent().set(&key, &ids);
+        env.storage().persistent().extend_ttl(&key, LEDGER_BUMP, LEDGER_BUMP);
+    }
+
+    /// #1511: Remove an escrow ID from its depositor's index once the escrow is
+    /// no longer active (released or cancelled). Order of the other IDs is kept.
+    fn unindex_depositor_escrow(env: &Env, depositor: &Address, escrow_id: &BytesN<32>) {
+        let key = DataKey::DepositorEscrows(depositor.clone());
+        let Some(ids) = env.storage().persistent().get::<_, Vec<BytesN<32>>>(&key) else {
+            return;
+        };
+
+        let mut remaining = Vec::new(env);
+        for id in ids.iter() {
+            if id != *escrow_id {
+                remaining.push_back(id);
+            }
+        }
+
+        if remaining.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            env.storage().persistent().extend_ttl(&key, LEDGER_BUMP, LEDGER_BUMP);
+        }
     }
 
     /// Release escrowed IPs to the beneficiary.
@@ -2613,6 +2707,7 @@ impl IpRegistry {
             LEDGER_BUMP,
             LEDGER_BUMP,
         );
+        Self::unindex_depositor_escrow(&env, &escrow.depositor, &escrow_id);
 
         env.events().publish(
             (symbol_short!("esc_rel"), escrow.depositor.clone()),
@@ -2653,6 +2748,7 @@ impl IpRegistry {
             LEDGER_BUMP,
             LEDGER_BUMP,
         );
+        Self::unindex_depositor_escrow(&env, &escrow.depositor, &escrow_id);
 
         env.events().publish(
             (symbol_short!("esc_cnl"), escrow.depositor.clone()),
