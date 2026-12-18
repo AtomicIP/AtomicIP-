@@ -92,9 +92,12 @@ function calculateBatchFees(swaps, options = {}) {
       ? (grossFee * BATCH_DISCOUNT_BPS) / BPS_DENOM
       : 0;
 
-    const netFee      = grossFee - discountAmount;
-    const protocolFee = (netFee * PROTOCOL_SPLIT_BPS) / BPS_DENOM;
-    const lpFee       = netFee - protocolFee;
+    // Round the net fee first, then derive the split from the rounded value.
+    // Rounding protocolFee and lpFee independently lets the two parts drift
+    // from the rounded netFee by up to 1e-8 per swap (#1458).
+    const netFee         = +(grossFee - discountAmount).toFixed(8);
+    const protocolFee    = +((netFee * PROTOCOL_SPLIT_BPS) / BPS_DENOM).toFixed(8);
+    const lpFee          = +(netFee - protocolFee).toFixed(8);
 
     return {
       id:             swap.id ?? i,
@@ -103,9 +106,9 @@ function calculateBatchFees(swaps, options = {}) {
       feeBps:         tierBps,
       grossFee:       +grossFee.toFixed(8),
       discountAmount: +discountAmount.toFixed(8),
-      netFee:         +netFee.toFixed(8),
-      protocolFee:    +protocolFee.toFixed(8),
-      lpFee:          +lpFee.toFixed(8),
+      netFee,
+      protocolFee,
+      lpFee,
     };
   });
 
