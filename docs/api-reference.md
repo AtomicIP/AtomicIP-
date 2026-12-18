@@ -1586,3 +1586,33 @@ Soroban smart contract RPC operations (read calls, simulation, ledger entry quer
 - **Queue Capacity (`max_queue_size`, default: 1000):** Maximum total depth of queued plus active requests. When this threshold is exceeded, additional incoming requests are immediately rejected with **HTTP 503 Service Unavailable**.
 - **Request Timeout (`request_timeout`, default: 30s):** Maximum time a request is permitted to wait in the queue for a concurrency slot. If the timeout expires before a slot becomes available, the server returns **HTTP 408 Request Timeout**.
 - **Client Backoff & Retry Strategy:** Clients receiving `503 Service Unavailable` or `408 Request Timeout` should apply exponential backoff with randomized jitter before retrying.
+
+## Admin controls and IP expiry getter (#1504–#1507)
+
+### `pause` / `unpause` / `is_paused` (#1504)
+
+Emergency pause for the IP registry. While paused, `commit_ip`, `batch_commit_ip`, `transfer_ip`, `revoke_ip`, `batch_escrow_commitments`, `release_batch_escrow` and `cancel_batch_escrow` panic with `ContractPaused`. Read-only functions and `verify_commitment` remain available.
+
+#### Signature
+
+```rust
+pub fn pause(env: Env)
+pub fn unpause(env: Env)
+pub fn is_paused(env: Env) -> bool
+```
+
+#### Authorization
+
+`pause` and `unpause` require authorization from the stored admin. `is_paused` is read-only.
+
+#### Events
+
+Emits `paused` with `(paused: bool, admin: Address)` each time the state changes. Calling `pause` on an already-paused registry (or `unpause` on an active one) changes nothing and emits no event.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `NotInitialized` | 36 | No admin is configured |
+| `ContractPaused` | 88 | A gated entry point is called while paused |
+

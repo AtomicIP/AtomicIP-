@@ -112,6 +112,10 @@ mod admin_handover_tests;
 #[cfg(test)]
 mod arbitration_stake_tests;
 
+// #1504: admin emergency pause gating commits, transfers, revocations and escrow
+#[cfg(test)]
+mod emergency_pause_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -275,6 +279,8 @@ pub enum ContractError {
     AlreadyVoted = 86,
     /// #1370: Not enough arbitrators have voted to finalize the case.
     ArbitrationQuorumNotMet = 87,
+    /// #1504: A state-changing entry point was called while the registry is paused.
+    ContractPaused = 88,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -430,6 +436,8 @@ pub enum DataKey {
     NotaryPublicKey,        // Issue #428: stores the trusted notary Ed25519 public key (32 bytes)
     CommitmentHashes, // Issue #429: stores Vec<BytesN<32>> of all commitment hashes for rollback protection
     IpPowDifficulty(u64), // stores the pow_difficulty used at commit time for strength scoring
+    /// #1504: Emergency pause flag. `true` halts commits, transfers, revocations and escrow.
+    Paused,
     // Previously missing variants (used in existing code)
     ShardIps(u32), // Issue #437: legacy unbounded shard vector; Issue #785 migrates entries out of this lazily
     /// Issue #785: maps (shard_id, sub_index) -> bounded Vec<u64> of IP IDs (capacity SUB_SHARD_CAPACITY)
@@ -615,6 +623,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
     "verify_commitment_pow", "verify_ip_merkle_proof", "verify_ownership_challenge", "verify_threshold_signatures",
     "vote_on_dispute",
+    "is_paused", "pause", "unpause",
 ];
 
 /// Names of every `DataKey` storage-key variant the currently deployed
@@ -633,6 +642,7 @@ const CURRENT_STORAGE_KEYS: &[&str] = &[
     "OwnerCategories", "CategoryDepth", "ThresholdConfig", "ThresholdSignatures", "BatchMetadata",
     "EncryptedCommitment", "BatchEscrow", "MerkleProof", "CommitmentAlgorithm", "CommitmentLinks", "LinkedCommitments",
     "ZkCacheEntry", "ZkCacheEpoch", "ZkCacheSlot", "ZkCacheCursor", "ZkCacheStats",
+    "Paused",
 ];
 
 /// (error name, error code) pairs defined by the currently deployed contract.
@@ -1303,6 +1313,70 @@ impl IpRegistry {
             .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized))
     }
 
+    // ── Issue #1504: Emergency pause ──────────────────────────────────────────
+
+    /// Halt state-changing operations until [`Self::unpause`] is called. Admin-only.
+    ///
+    /// While paused, `commit_ip`, `batch_commit_ip`, `transfer_ip`, `revoke_ip`
+    /// and the escrow entry points (`batch_escrow_commitments`,
+    /// `release_batch_escrow`, `cancel_batch_escrow`) panic with `ContractPaused`.
+    /// Read-only functions and `verify_commitment` stay available.
+    ///
+    /// Emits a `paused` event with `(paused, admin)` whenever the state changes.
+    /// Pausing an already-paused registry is a no-op and emits nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `NotInitialized` if no admin is configured, or with an auth
+    /// error if the stored admin did not authorize the call.
+    pub fn pause(env: Env) {
+        Self::set_paused(&env, true);
+    }
+
+    /// Lift an emergency pause. Admin-only. Emits a `paused` event on change.
+    ///
+    /// # Panics
+    ///
+    /// Same as [`Self::pause`].
+    pub fn unpause(env: Env) {
+        Self::set_paused(&env, false);
+    }
+
+    /// Returns `true` while the registry is paused. Read-only and always available.
+    pub fn is_paused(env: Env) -> bool {
+        Self::read_paused(&env)
+    }
+
+    fn read_paused(env: &Env) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    fn set_paused(env: &Env, paused: bool) {
+        let admin = Self::require_admin(env);
+        admin.require_auth();
+
+        if Self::read_paused(env) == paused {
+            return;
+        }
+
+        env.storage().persistent().set(&DataKey::Paused, &paused);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Paused, LEDGER_BUMP, LEDGER_BUMP);
+        env.events()
+            .publish((symbol_short!("paused"),), (paused, admin));
+    }
+
+    /// Panics with `ContractPaused` while the emergency pause flag is set.
+    fn require_not_paused(env: &Env) {
+        if Self::read_paused(env) {
+            panic_with_error!(env, ContractError::ContractPaused);
+        }
+    }
+
     /// Timestamp a new IP commitment. Returns the assigned IP ID.
     ///
     /// This function creates a new IP record with a cryptographic commitment hash,
@@ -1366,6 +1440,9 @@ impl IpRegistry {
         pow_difficulty: u32,
         algorithm: CommitmentAlgorithm,
     ) -> u64 {
+        // #1504: `commit_ip` routes through here, so this gates both entry points.
+        Self::require_not_paused(&env);
+
         // Enforced by the Soroban host: panics if the transaction does not carry
         // a valid authorization for `owner`. This is the correct auth pattern.
         owner.require_auth();
@@ -1560,6 +1637,8 @@ impl IpRegistry {
         pow_difficulty: u32,
         algorithm: CommitmentAlgorithm,
     ) -> Vec<u64> {
+        // #1504: `batch_commit_ip` routes through here, so this gates both entry points.
+        Self::require_not_paused(&env);
         owner.require_auth();
 
         // #1161: Cap batch size to stay within Soroban compute and ledger-entry limits.
@@ -2513,6 +2592,7 @@ impl IpRegistry {
         release_to: Address,
         timeout: u64,
     ) -> BytesN<32> {
+        Self::require_not_paused(&env);
         depositor.require_auth();
 
         for ip_id in ip_ids.iter() {
@@ -2577,6 +2657,7 @@ impl IpRegistry {
     ///
     /// Panics if escrow not found, not active, or caller unauthorized.
     pub fn release_batch_escrow(env: Env, escrow_id: BytesN<32>) {
+        Self::require_not_paused(&env);
         let mut escrow: EscrowRecord = env
             .storage()
             .persistent()
@@ -2617,6 +2698,7 @@ impl IpRegistry {
     ///
     /// Panics if escrow not found, not active, timeout not reached, or caller unauthorized.
     pub fn cancel_batch_escrow(env: Env, escrow_id: BytesN<32>) {
+        Self::require_not_paused(&env);
         let mut escrow: EscrowRecord = env
             .storage()
             .persistent()
@@ -2670,6 +2752,7 @@ impl IpRegistry {
     /// * The IP record does not exist (IpNotFound error)
     /// * The current owner does not authorize the transaction (auth error)
     pub fn transfer_ip(env: Env, ip_id: u64, new_owner: Address) {
+        Self::require_not_paused(&env);
         let record = require_ip_exists(&env, ip_id);
 
         record.owner.require_auth();
@@ -2792,6 +2875,7 @@ impl IpRegistry {
     ///
     /// Panics if the IP does not exist, the owner does not authorize, or the IP is already revoked.
     pub fn revoke_ip(env: Env, ip_id: u64) {
+        Self::require_not_paused(&env);
         let mut record = require_ip_exists(&env, ip_id);
 
         record.owner.require_auth();
