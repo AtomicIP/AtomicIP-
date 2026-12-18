@@ -98,6 +98,9 @@ mod per_ip_auth_tests;
 #[cfg(test)]
 mod admin_handover_tests;
 
+#[cfg(test)]
+mod licensee_index_tests;
+
 // #1367 / #1368 / #1369 / #1370: arbitration voting, finalization and stake ownership
 #[cfg(test)]
 mod arbitration_stake_tests;
@@ -532,6 +535,9 @@ pub enum DataKey {
     // Issue #1105: Encrypted metadata key management and field-level records
     MetadataKey(u32),             // maps key_id -> MetadataKeyRecord
     ActiveMetadataKey,            // the key_id used for new encrypted metadata writes
+    /// #1512: Reverse index — licensee address -> Vec<u64> of IP IDs on which
+    /// that address currently holds a license.
+    LicenseeIps(Address),
 }
 
 // ── Upgrade Compatibility Manifest (#791) ───────────────────────────────────
@@ -586,7 +592,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "get_ip_notary_signature", "get_ip_strength", "get_ip_suggested_price", "get_ip_version_chain",
     "get_pending_upgrade", "get_upgrade_timelock", "get_notary_key_at", "get_notary_key_history",
     "get_linked_commitments",
-    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_ownership_challenge",
+    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_licenses_for_licensee", "get_ownership_challenge",
     "get_partial_disclosure", "get_pow_difficulty", "get_renewal_count", "get_reputation",
     "get_stake", "get_threshold_config", "get_threshold_signatures", "grant_ip_access",
     "grant_license", "initialize", "initiate_dispute", "is_delegate",
@@ -3792,6 +3798,7 @@ impl IpRegistry {
                     ContractError::LicenseeCapReached as u32,
                 ));
             }
+            validation::add_licensee_index(&env, &licensee, ip_id);
             licenses.push_back(LicenseEntry {
                 licensee,
                 terms_hash,
@@ -3827,6 +3834,7 @@ impl IpRegistry {
 
         if let Some(pos) = licenses.iter().position(|e| e.licensee == licensee) {
             licenses.remove(pos as u32);
+            validation::remove_licensee_index(&env, &licensee, ip_id);
             Self::append_audit_entry(
                 &env,
                 ip_id,
@@ -3856,6 +3864,39 @@ impl IpRegistry {
             .persistent()
             .get(&DataKey::IpLicenses(ip_id))
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// #1512: Reverse lookup — the IP IDs on which `licensee` currently holds a
+    /// license. Paged: skips `offset` entries and returns at most `limit` IDs,
+    /// capped at 64 per call (`limit` of 0 or above 64 both mean 64).
+    pub fn get_licenses_for_licensee(
+        env: Env,
+        licensee: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<u64> {
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LicenseeIps(licensee))
+            .unwrap_or(Vec::new(&env));
+
+        let max_per_page: u32 = 64;
+        let effective_limit = if limit == 0 || limit > max_per_page {
+            max_per_page
+        } else {
+            limit
+        };
+
+        let total = ids.len();
+        let start = offset.min(total);
+        let end = (start + effective_limit).min(total);
+
+        let mut page: Vec<u64> = Vec::new(&env);
+        for i in start..end {
+            page.push_back(ids.get(i).unwrap());
+        }
+        page
     }
 
     /// Set or update the suggested price for an IP. Owner-only. Pass 0 to clear.
