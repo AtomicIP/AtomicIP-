@@ -71,6 +71,7 @@ mod tests {
         let client = AtomicSwapClient::new(&env, &contract_id);
         client.initialize(&<soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env), &registry_id);
         client.set_admin(&admin);
+        client.accept_admin();
 
         let timeout = env.ledger().timestamp() + 100;
         let swap_id =
