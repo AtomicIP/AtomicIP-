@@ -551,6 +551,53 @@ describe("recordBatchToLedger — recording", () => {
   });
 });
 
+describe("recordBatchToLedger — idempotency (#1456)", () => {
+  const distributions = [
+    {
+      swapId: "s1",
+      assetId: "asset-1",
+      payouts: [
+        { beneficiaryId: "b1", amount: 100 },
+        { beneficiaryId: "b2", amount: 50 },
+      ],
+    },
+  ];
+
+  test("retrying the same batch does not change the ledger length", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    const lengthAfterFirst = ledger.length;
+
+    const retry = recordBatchToLedger(ledger, distributions);
+    expect(ledger).toHaveLength(lengthAfterFirst);
+    expect(retry).toHaveLength(0);
+  });
+
+  test("a distribution already recorded as PAID is not recorded again", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    ledger.forEach((e) => (e.status = "PAID"));
+
+    recordBatchToLedger(ledger, distributions);
+    expect(ledger).toHaveLength(2);
+    expect(ledger.every((e) => e.status === "PAID")).toBe(true);
+  });
+
+  test("the same distribution listed twice in one call is recorded once", () => {
+    const ledger = [];
+    const entries = recordBatchToLedger(ledger, [distributions[0], distributions[0]]);
+    expect(entries).toHaveLength(2);
+    expect(ledger).toHaveLength(2);
+  });
+
+  test("a different assetId for the same swap is still recorded", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    recordBatchToLedger(ledger, [{ ...distributions[0], assetId: "asset-2" }]);
+    expect(ledger).toHaveLength(4);
+  });
+});
+
 describe("recordBatchToLedger — timestamp consistency", () => {
   test("all entries from same batch have same createdAt", () => {
     const distributions = [
