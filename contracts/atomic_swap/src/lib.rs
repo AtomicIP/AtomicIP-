@@ -6137,6 +6137,10 @@ impl AtomicSwap {
     /// #1089: Runs and clears the swap's finality callbacks. Callable by anyone
     /// once settlement is final. Returns how many callbacks ran. Callbacks are
     /// cleared before any is invoked, so a re-entrant call cannot repeat them.
+    ///
+    /// #1523: Each callback publishes one `fin_cb` event with its target
+    /// contract, function, and outcome. A failing callback is recorded as
+    /// `succeeded: false` and does not stop the callbacks after it.
     pub fn execute_finality_callbacks(env: Env, swap_id: u64) -> u32 {
         if !Self::settlement_is_final(&env, swap_id) {
             env.panic_with_error(Error::from_contract_error(
@@ -6154,13 +6158,23 @@ impl AtomicSwap {
 
         let args: Vec<Val> = Vec::from_array(&env, [swap_id.into_val(&env)]);
         for callback in callbacks.iter() {
-            let _: Val = env.invoke_contract(&callback.contract, &callback.function, args.clone());
+            // try_invoke_contract records a failing callback as its own outcome;
+            // a plain invoke would revert the whole batch and lose the event.
+            let succeeded = matches!(
+                env.try_invoke_contract::<Val, Error>(
+                    &callback.contract,
+                    &callback.function,
+                    args.clone(),
+                ),
+                Ok(Ok(_))
+            );
             env.events().publish(
                 (soroban_sdk::symbol_short!("fin_cb"),),
                 FinalityCallbackExecutedEvent {
                     swap_id,
                     contract: callback.contract.clone(),
                     function: callback.function.clone(),
+                    succeeded,
                 },
             );
         }

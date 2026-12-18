@@ -271,14 +271,14 @@ mod tests {
         }
     }
 
-    // ── #1361: one failing callback blocks the rest ─────────────────────────
+    // ── #1361: a failing callback must not block the rest ───────────────────
     //
-    // A panicking callback reverts the whole `execute_finality_callbacks`
-    // transaction. The callback list stays in storage, so every later attempt
-    // fails the same way and the healthy callback never runs.
+    // A failing callback is recorded with `succeeded: false` and the callbacks
+    // after it still run. The callback list is cleared before any runs, so a
+    // failed callback is not retried on later calls.
 
     #[test]
-    fn test_panicking_callback_blocks_healthy_callback() {
+    fn test_failing_callback_does_not_block_healthy_callback() {
         let f = settled_swap();
         let panicker = f.env.register(FinalityPanicker, ());
         let receiver = f.env.register(FinalityReceiver, ());
@@ -298,12 +298,77 @@ mod tests {
         );
 
         f.advance_ledgers(DEFAULT_FINALITY_BLOCKS);
-        assert!(f.client().try_execute_finality_callbacks(&f.swap_id).is_err());
-        assert_eq!(receiver_client.hits(), 0);
+        assert_eq!(f.client().execute_finality_callbacks(&f.swap_id), 2);
+        assert_eq!(receiver_client.hits(), 1);
 
-        // The failing callback is still stored, so the next run fails too.
-        assert!(f.client().try_execute_finality_callbacks(&f.swap_id).is_err());
-        assert_eq!(receiver_client.hits(), 0);
+        // The failed callback was cleared with the rest, so a second run is a no-op.
+        assert_eq!(f.client().execute_finality_callbacks(&f.swap_id), 0);
+        assert_eq!(receiver_client.hits(), 1);
+    }
+
+    // ── #1523: one event per callback with its outcome ──────────────────────
+
+    /// Outcomes (`succeeded` flags) of the `fin_cb` events the environment
+    /// published, in emission order.
+    fn fin_cb_outcomes(env: &Env) -> std::vec::Vec<bool> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScMapEntry, ScVal};
+
+        let mut outcomes = std::vec::Vec::new();
+        for event in env.events().all().events().iter() {
+            let ContractEventBody::V0(v0) = &event.body;
+            if !matches!(
+                v0.topics.first(),
+                Some(ScVal::Symbol(sym)) if sym.0.as_slice() == b"fin_cb"
+            ) {
+                continue;
+            }
+            if let ScVal::Map(Some(map)) = &v0.data {
+                for ScMapEntry { key, val } in map.0.iter() {
+                    if let (ScVal::Symbol(name), ScVal::Bool(flag)) = (key, val) {
+                        if name.0.as_slice() == b"succeeded" {
+                            outcomes.push(*flag);
+                        }
+                    }
+                }
+            }
+        }
+        outcomes
+    }
+
+    #[test]
+    fn test_callback_events_record_success_and_failure_in_order() {
+        let f = settled_swap();
+        let panicker = f.env.register(FinalityPanicker, ());
+        let receiver = f.env.register(FinalityReceiver, ());
+        let receiver_client = FinalityReceiverClient::new(&f.env, &receiver);
+
+        // Success, failure, success: the failure must not stop the last callback.
+        f.client().register_finality_callback(
+            &f.swap_id,
+            &f.seller,
+            &receiver,
+            &symbol_short!("on_final"),
+        );
+        f.client().register_finality_callback(
+            &f.swap_id,
+            &f.seller,
+            &panicker,
+            &symbol_short!("on_final"),
+        );
+        f.client().register_finality_callback(
+            &f.swap_id,
+            &f.buyer,
+            &receiver,
+            &symbol_short!("on_final"),
+        );
+
+        f.advance_ledgers(DEFAULT_FINALITY_BLOCKS);
+        assert_eq!(f.client().execute_finality_callbacks(&f.swap_id), 3);
+        // Read the events before any further invocation, which replaces them.
+        assert_eq!(fin_cb_outcomes(&f.env), std::vec![true, false, true]);
+
+        assert_eq!(receiver_client.hits(), 2);
     }
 
     // ── #1362: register_finality_callback has no target allowlist ───────────

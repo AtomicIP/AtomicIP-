@@ -832,4 +832,7 @@ pub struct FinalityCallbackExecutedEvent {
     pub swap_id: u64,
     pub contract: Address,
     pub function: soroban_sdk::Symbol,
+    /// #1523: `true` if the callback returned normally, `false` if it failed.
+    /// A failed callback does not stop the remaining callbacks from running.
+    pub succeeded: bool,
 }
