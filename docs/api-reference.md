@@ -1556,6 +1556,46 @@ fn fund_insurance_pool(env: Env, funder: Address, token: Address, amount: i128)
 Funder-authorized. Transfers `amount` of `token` into the contract and credits
 it to that token's insurance pool. Panics with `PriceTooSmall` (3) if `amount`
 is not positive. Publishes `ins_fund` with an `InsurancePoolFundedEvent`.
+The amount is also credited to the funder's own contribution, readable with
+`get_funder_balance`.
+
+### `get_funder_balance`
+
+```rust
+fn get_funder_balance(env: Env, funder: Address, token: Address) -> i128
+```
+
+Read-only. The total `funder` has contributed to the token's pool and not yet
+withdrawn. Premiums are not counted, so a buyer or seller reads zero.
+
+### `withdraw_funder_balance`
+
+```rust
+fn withdraw_funder_balance(env: Env, funder: Address, token: Address, amount: i128)
+```
+
+Funder-authorized. Withdraws part or all of the funder's own contribution to
+their address. Two limits apply, and the first one that fails is reported:
+
+| Error | Code | Meaning |
+|---|---:|---|
+| `InvalidWithdrawalAmount` | 93 | `amount` is not positive |
+| `InsufficientFunderBalance` | 95 | `amount` exceeds the funder's recorded contribution |
+| `InsufficientUnreservedBalance` | 94 | `amount` exceeds the pool's unreserved balance (`balance - reserved`), so the withdrawal would draw on coverage that backs an outstanding policy |
+
+Publishes `ins_wd` with an `InsurancePoolWithdrawnEvent`.
+
+### `withdraw_insurance_pool`
+
+```rust
+fn withdraw_insurance_pool(env: Env, admin: Address, token: Address, amount: i128)
+```
+
+Admin-only. Sends up to the pool's unreserved balance to the admin. Reserved
+coverage can never leave the pool through this path, and an under-collateralized
+pool has no withdrawable balance. Panics with `Unauthorized` (23),
+`InvalidWithdrawalAmount` (93) or `InsufficientUnreservedBalance` (94). Publishes
+`ins_wd`.
 
 ### Premium calculation
 
