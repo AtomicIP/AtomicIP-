@@ -116,6 +116,10 @@ mod arbitration_stake_tests;
 #[cfg(test)]
 mod emergency_pause_tests;
 
+// #1505: admin reinstatement of revoked IPs, with hash-conflict rejection
+#[cfg(test)]
+mod reinstate_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -281,6 +285,10 @@ pub enum ContractError {
     ArbitrationQuorumNotMet = 87,
     /// #1504: A state-changing entry point was called while the registry is paused.
     ContractPaused = 88,
+    /// #1505: `reinstate_ip` was called on an IP that is not revoked.
+    IpNotRevoked = 89,
+    /// #1505: The IP's commitment hash is now bound to another active IP, so it cannot be reinstated.
+    CommitmentHashConflict = 90,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -438,6 +446,8 @@ pub enum DataKey {
     IpPowDifficulty(u64), // stores the pow_difficulty used at commit time for strength scoring
     /// #1504: Emergency pause flag. `true` halts commits, transfers, revocations and escrow.
     Paused,
+    /// #1505: Ledger timestamp at which an IP was last revoked. Cleared on reinstatement.
+    RevokedAt(u64),
     // Previously missing variants (used in existing code)
     ShardIps(u32), // Issue #437: legacy unbounded shard vector; Issue #785 migrates entries out of this lazily
     /// Issue #785: maps (shard_id, sub_index) -> bounded Vec<u64> of IP IDs (capacity SUB_SHARD_CAPACITY)
@@ -623,7 +633,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
     "verify_commitment_pow", "verify_ip_merkle_proof", "verify_ownership_challenge", "verify_threshold_signatures",
     "vote_on_dispute",
-    "is_paused", "pause", "unpause",
+    "is_paused", "pause", "reinstate_ip", "unpause",
 ];
 
 /// Names of every `DataKey` storage-key variant the currently deployed
@@ -642,7 +652,7 @@ const CURRENT_STORAGE_KEYS: &[&str] = &[
     "OwnerCategories", "CategoryDepth", "ThresholdConfig", "ThresholdSignatures", "BatchMetadata",
     "EncryptedCommitment", "BatchEscrow", "MerkleProof", "CommitmentAlgorithm", "CommitmentLinks", "LinkedCommitments",
     "ZkCacheEntry", "ZkCacheEpoch", "ZkCacheSlot", "ZkCacheCursor", "ZkCacheStats",
-    "Paused",
+    "Paused", "RevokedAt",
 ];
 
 /// (error name, error code) pairs defined by the currently deployed contract.
@@ -2883,8 +2893,16 @@ impl IpRegistry {
         require_not_revoked(&env, &record);
 
         let revoked_hash = record.commitment_hash.clone();
+        let now = env.ledger().timestamp();
 
         record.revoked = true;
+        // #1505: remember when the revocation happened so a later reinstatement can report it.
+        env.storage()
+            .persistent()
+            .set(&DataKey::RevokedAt(ip_id), &now);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::RevokedAt(ip_id), LEDGER_BUMP, LEDGER_BUMP);
         env.storage()
             .persistent()
             .set(&DataKey::IpRecord(ip_id), &record);
@@ -2902,6 +2920,106 @@ impl IpRegistry {
 
         // Issue #812: Mark cached Merkle root stale for this owner
         Self::mark_merkle_root_stale(&env, &record.owner);
+    }
+
+    /// Reinstate a revoked IP, returning it to active status. Admin-only (#1505).
+    ///
+    /// Use this to undo a revocation made by mistake, or one made during a dispute
+    /// that was later dismissed. The IP keeps its ID and commitment hash.
+    ///
+    /// Reinstatement is refused when the commitment hash is now bound to another
+    /// active IP, which would otherwise leave two live records for one commitment.
+    ///
+    /// Emits a `reinst` event with `(ip_id, reason, revoked_at)`, where `revoked_at`
+    /// is the ledger timestamp of the revocation being undone. For IPs revoked before
+    /// `RevokedAt` was recorded, it is read from the audit trail's `revoked` entry.
+    ///
+    /// # Panics
+    ///
+    /// * `NotInitialized` if no admin is configured
+    /// * Auth error if the admin did not authorize the call
+    /// * `IpNotFound` if the IP does not exist
+    /// * `IpNotRevoked` if the IP is active, including a second reinstatement
+    /// * `CommitmentHashConflict` if another active IP now holds the same hash
+    pub fn reinstate_ip(env: Env, ip_id: u64, reason: soroban_sdk::String) {
+        Self::require_admin(&env).require_auth();
+
+        let mut record = require_ip_exists(&env, ip_id);
+        if !record.revoked {
+            panic_with_error!(&env, ContractError::IpNotRevoked);
+        }
+
+        // The hash must not be held by anyone other than this IP's owner, and no other
+        // active IP owned by that owner may carry the same hash.
+        let holder: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CommitmentOwner(record.commitment_hash.clone()));
+        if holder.is_some_and(|h| h != record.owner) {
+            panic_with_error!(&env, ContractError::CommitmentHashConflict);
+        }
+        let owner_ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OwnerIps(record.owner.clone()))
+            .unwrap_or(Vec::new(&env));
+        for other_id in owner_ids.iter() {
+            if other_id == ip_id {
+                continue;
+            }
+            if let Some(other) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, IpRecord>(&DataKey::IpRecord(other_id))
+            {
+                if !other.revoked && other.commitment_hash == record.commitment_hash {
+                    panic_with_error!(&env, ContractError::CommitmentHashConflict);
+                }
+            }
+        }
+
+        let revoked_at = Self::revoked_at(&env, ip_id);
+
+        record.revoked = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::IpRecord(ip_id), &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::IpRecord(ip_id), LEDGER_BUMP, LEDGER_BUMP);
+        env.storage().persistent().remove(&DataKey::RevokedAt(ip_id));
+
+        Self::append_audit_entry(&env, ip_id, symbol_short!("reinst"), record.owner.clone());
+        Self::mark_merkle_root_stale(&env, &record.owner);
+
+        env.events().publish(
+            (symbol_short!("reinst"), record.owner.clone()),
+            (ip_id, reason, revoked_at),
+        );
+    }
+
+    /// Timestamp of the most recent revocation of `ip_id`. Falls back to the
+    /// audit trail's `revoked` entry for IPs revoked before `RevokedAt` existed,
+    /// and returns 0 if neither source has one.
+    fn revoked_at(env: &Env, ip_id: u64) -> u64 {
+        if let Some(ts) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u64>(&DataKey::RevokedAt(ip_id))
+        {
+            return ts;
+        }
+        let trail: Vec<AuditEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::IpAuditTrail(ip_id))
+            .unwrap_or(Vec::new(env));
+        for entry in trail.iter().rev() {
+            if entry.action == symbol_short!("revoked") {
+                return entry.timestamp;
+            }
+        }
+        0
     }
 
     /// Validate that a candidate WASM is compatible for upgrade.

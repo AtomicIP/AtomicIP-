@@ -1616,3 +1616,29 @@ Emits `paused` with `(paused: bool, admin: Address)` each time the state changes
 | `NotInitialized` | 36 | No admin is configured |
 | `ContractPaused` | 88 | A gated entry point is called while paused |
 
+### `reinstate_ip` (#1505)
+
+Restores a revoked IP to active status. The IP keeps its ID and commitment hash.
+
+#### Signature
+
+```rust
+pub fn reinstate_ip(env: Env, ip_id: u64, reason: soroban_sdk::String)
+```
+
+#### Authorization
+
+Requires authorization from the stored admin.
+
+#### Events
+
+Emits `reinst` with topics `(reinst, owner)` and data `(ip_id, reason, revoked_at)`. `revoked_at` is the ledger timestamp of the revocation being undone. For IPs revoked before that timestamp was recorded, it is read from the audit trail; it is `0` if neither source has it.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `IpNotFound` | 1 | IP does not exist |
+| `IpNotRevoked` | 89 | IP is active, including a second reinstatement of the same IP |
+| `CommitmentHashConflict` | 90 | The commitment hash is held by a different owner, or by another active IP of the same owner |
+
