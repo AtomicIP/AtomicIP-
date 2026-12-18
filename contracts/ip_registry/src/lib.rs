@@ -106,6 +106,10 @@ mod arbitration_stake_tests;
 #[cfg(test)]
 mod access_grant_pagination_tests;
 
+// #1509: paginated reads for the notary list
+#[cfg(test)]
+mod notary_list_pagination_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -370,6 +374,10 @@ pub const MAX_ANON_COMMITS_PER_LEDGER: u32 = 500;
 /// `get_ip_access_grants_page` call. A requested `limit` of 0 or above this
 /// value is clamped to it.
 pub const MAX_ACCESS_GRANTS_PAGE: u32 = 100;
+
+/// #1509: Maximum number of notary addresses returned by one `list_notaries_page`
+/// call. A requested `limit` of 0 or above this value is clamped to it.
+pub const MAX_NOTARY_PAGE: u32 = 100;
 
 fn commitment_hash(
     env: &Env,
@@ -8952,11 +8960,48 @@ impl IpRegistry {
     }
 
     /// List all registered notaries.
+    ///
+    /// **Unbounded:** returns the whole list in one value. `register_notary` is
+    /// open to any account, so the result can grow without limit. Use
+    /// `list_notaries_page` to read it in bounded pages.
     pub fn list_notaries(env: Env) -> soroban_sdk::Vec<Address> {
         env.storage()
             .persistent()
             .get(&DataKey::NotaryList)
             .unwrap_or(soroban_sdk::Vec::new(&env))
+    }
+
+    /// List one page of registered notaries (#1509).
+    ///
+    /// Notaries are returned in registration order, starting at index `start`.
+    /// At most `limit` addresses are returned; `limit` is capped at
+    /// `MAX_NOTARY_PAGE` (100), and a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec. A page shorter than the
+    /// requested size means there are no further notaries.
+    pub fn list_notaries_page(env: Env, start: u32, limit: u32) -> soroban_sdk::Vec<Address> {
+        let notaries: soroban_sdk::Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NotaryList)
+            .unwrap_or(soroban_sdk::Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_NOTARY_PAGE {
+            MAX_NOTARY_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(notaries.len());
+
+        let mut page = soroban_sdk::Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(notary) = notaries.get(i) {
+                page.push_back(notary);
+            }
+            i += 1;
+        }
+        page
     }
 
     // ── Issue #1071: Commitment Proof of Non-Existence ────────────────────────
