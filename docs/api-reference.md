@@ -922,22 +922,51 @@ pub struct CategoryInfo {
 | `InvalidCategoryHash` | 32 | Category hash is all zeros |
 | `InvalidCategoryDepth` | 33 | Category path exceeds `MAX_CATEGORY_DEPTH` |
 | `CategoryNotFound` | 34 | Category hash not registered |
+| `CategoryQuotaExceeded` | 90 | Caller already has as many registered category paths as the quota allows (#1503) |
 
 ### `register_category_path`
 
 Register a category path and compute its hash. Stores the depth for subsequent validation.
 
 ```rust
-pub fn register_category_path(env: Env, path: Bytes) -> BytesN<32>
+pub fn register_category_path(env: Env, caller: Address, path: Bytes) -> BytesN<32>
 ```
 
 | Parameter | Type | Description |
 |---|---|---|
+| `caller` | `Address` | Account registering the path. Must authorize the call (#1503). |
 | `path` | `Bytes` | Human-readable path, e.g. `b"Software/Cryptography/ZK-Proofs"` |
 
 **Returns:** The SHA-256 hash of the path as `BytesN<32>`.
 
+Each distinct path the caller registers first counts once toward that caller's quota.
+The default quota is `DEFAULT_CATEGORY_QUOTA` (100). The admin can change it with
+`set_category_quota`. Re-registering a path that already exists does not use quota and
+keeps its original registrant. A registration fee is not charged.
+
 Panics with `InvalidCategoryDepth` if the path exceeds `MAX_CATEGORY_DEPTH` segments.
+Panics with `CategoryQuotaExceeded` if the caller is at quota and the path is new. The
+depth check runs first, so a rejected path never uses quota.
+
+### `set_category_quota`
+
+Admin only. Sets the maximum number of distinct category paths one caller may register.
+A quota of `0` blocks new paths for everyone. Lowering the quota does not remove paths
+that were already registered.
+
+```rust
+pub fn set_category_quota(env: Env, quota: u32)
+```
+
+### `get_category_quota` / `get_category_count`
+
+```rust
+pub fn get_category_quota(env: Env) -> u32
+pub fn get_category_count(env: Env, caller: Address) -> u32
+```
+
+`get_category_quota` returns the configured quota, or `DEFAULT_CATEGORY_QUOTA` if none is set.
+`get_category_count` returns how many distinct paths the caller has registered.
 
 ### `validate_category`
 
@@ -994,7 +1023,7 @@ Returns an empty vector if the owner has no categories.
 ```rust
 // Register a hierarchical category
 let path = Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs");
-let cat_hash = client.register_category_path(&path);
+let cat_hash = client.register_category_path(&owner, &path);
 
 // Assign IP to category
 client.assign_ip_to_category(&ip_id, &cat_hash);

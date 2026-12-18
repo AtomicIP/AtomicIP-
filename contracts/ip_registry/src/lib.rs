@@ -49,6 +49,9 @@ mod snapshot_tests;
 mod snapshot_pagination_tests;
 
 #[cfg(test)]
+mod category_quota_tests;
+
+#[cfg(test)]
 mod differential_tests;
 
 #[cfg(test)]
@@ -272,6 +275,8 @@ pub enum ContractError {
     InvalidSnapshotLimit = 88,
     /// #1502: `start_ip_id` does not match the resume cursor of the snapshot in progress.
     SnapshotCursorMismatch = 89,
+    /// #1503: The caller already has as many registered category paths as the quota allows.
+    CategoryQuotaExceeded = 90,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -359,6 +364,10 @@ const SHARD_MIGRATION_BATCH: u32 = 64;
 /// Issue #459: Maximum allowed category hierarchy depth.
 /// Supports paths like "Software/Cryptography/ZK-Proofs/DLV/AXIOM" (depth 5).
 pub const MAX_CATEGORY_DEPTH: u32 = 10;
+
+/// #1503: Default cap on distinct category paths one caller may register.
+/// The admin can change it with `set_category_quota`.
+pub const DEFAULT_CATEGORY_QUOTA: u32 = 100;
 
 /// #1161: Maximum commitment hashes accepted by one `batch_commit_ip` call.
 pub const MAX_BATCH_COMMIT: u32 = 100;
@@ -524,6 +533,8 @@ pub enum DataKey {
     MerkleSnapshot(u64),          // maps snapshot_id -> MerkleSnapshotRecord (timestamp + root)
     NextSnapshotId,               // monotonic snapshot counter
     PendingSnapshot,              // #1502: the paginated snapshot in progress (at most one)
+    CategoryCount(Address),       // #1503: distinct category paths first registered by this caller
+    CategoryQuota,                // #1503: admin-set cap on category paths per caller
     // Issue #1072: Hierarchical access control delegation
     AccessDelegation(u64, Address), // maps (ip_id, delegate) -> AccessDelegation record
     AccessDelegationList(u64),    // maps ip_id -> Vec<Address> of all delegates
@@ -7536,14 +7547,26 @@ impl IpRegistry {
     /// computes `sha256(path)` as the category hash, counts segments to determine
     /// depth, and persists the depth for subsequent validation.
     ///
+    /// #1503: The caller must authorize the call and is charged for each new path.
+    /// Each distinct path first registered by a caller counts once toward that
+    /// caller's quota (see `set_category_quota`). Re-registering an existing path
+    /// is a no-op for the quota, and the path keeps its original registrant.
+    ///
     /// # Panics
     ///
     /// Panics with `InvalidCategoryDepth` if the depth exceeds `MAX_CATEGORY_DEPTH`.
+    /// Panics with `CategoryQuotaExceeded` if the caller is at its quota and the path is new.
     ///
     /// # Returns
     ///
     /// The 32-byte category hash derived from the path.
-    pub fn register_category_path(env: Env, path: soroban_sdk::Bytes) -> BytesN<32> {
+    pub fn register_category_path(
+        env: Env,
+        caller: Address,
+        path: soroban_sdk::Bytes,
+    ) -> BytesN<32> {
+        caller.require_auth();
+
         let category_hash: BytesN<32> = env.crypto().sha256(&path).into();
 
         let mut depth: u32 = 1;
@@ -7559,6 +7582,24 @@ impl IpRegistry {
             panic_with_error!(&env, ContractError::InvalidCategoryDepth);
         }
 
+        // #1503: Only new paths cost the caller quota. The depth check runs first, so
+        // a rejected path never consumes quota.
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::CategoryDepth(category_hash.clone()))
+        {
+            let count_key = DataKey::CategoryCount(caller.clone());
+            let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+            if count >= Self::category_quota(&env) {
+                panic_with_error!(&env, ContractError::CategoryQuotaExceeded);
+            }
+            env.storage().persistent().set(&count_key, &(count + 1));
+            env.storage()
+                .persistent()
+                .extend_ttl(&count_key, LEDGER_BUMP, LEDGER_BUMP);
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::CategoryDepth(category_hash.clone()), &depth);
@@ -7572,6 +7613,42 @@ impl IpRegistry {
             .publish((symbol_short!("cat_reg"),), (category_hash.clone(), depth));
 
         category_hash
+    }
+
+    /// #1503: Admin: set the maximum number of distinct category paths one caller may register.
+    ///
+    /// A quota of 0 stops every caller from registering new paths. Existing paths are unaffected.
+    pub fn set_category_quota(env: Env, quota: u32) {
+        let admin = Self::require_admin(&env);
+        admin.require_auth();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::CategoryQuota, &quota);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::CategoryQuota, LEDGER_BUMP, LEDGER_BUMP);
+    }
+
+    /// #1503: Current per-caller category quota (`DEFAULT_CATEGORY_QUOTA` until the admin sets one).
+    pub fn get_category_quota(env: Env) -> u32 {
+        Self::category_quota(&env)
+    }
+
+    /// #1503: Number of distinct category paths `caller` has registered.
+    pub fn get_category_count(env: Env, caller: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CategoryCount(caller))
+            .unwrap_or(0)
+    }
+
+    /// #1503: Stored quota, or the default when none is set.
+    fn category_quota(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CategoryQuota)
+            .unwrap_or(DEFAULT_CATEGORY_QUOTA)
     }
 
     /// Validate a category hash.
@@ -11024,7 +11101,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let expected: BytesN<32> = env.crypto().sha256(&path).into();
         assert_eq!(cat_hash, expected);
@@ -11039,7 +11116,7 @@ mod tests {
 
         // 10 levels: MAX_CATEGORY_DEPTH
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h/i/j");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         assert_ne!(cat_hash, BytesN::from_array(&env, &[0u8; 32]));
     }
 
@@ -11053,7 +11130,7 @@ mod tests {
 
         // 11 levels: exceeds MAX_CATEGORY_DEPTH (10)
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h/i/j/k");
-        client.register_category_path(&path);
+        client.register_category_path(&Address::generate(&env), &path);
     }
 
     #[test]
@@ -11064,7 +11141,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"patents");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         assert_ne!(cat_hash, BytesN::from_array(&env, &[0u8; 32]));
     }
 
@@ -11081,11 +11158,11 @@ mod tests {
         let p4 = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV");
         let p5 = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV/AXIOM");
 
-        let h1 = client.register_category_path(&p1);
-        client.register_category_path(&p2);
-        client.register_category_path(&p3);
-        client.register_category_path(&p4);
-        let h5 = client.register_category_path(&p5);
+        let h1 = client.register_category_path(&Address::generate(&env), &p1);
+        client.register_category_path(&Address::generate(&env), &p2);
+        client.register_category_path(&Address::generate(&env), &p3);
+        client.register_category_path(&Address::generate(&env), &p4);
+        let h5 = client.register_category_path(&Address::generate(&env), &p5);
 
         let expected1: BytesN<32> = env.crypto().sha256(&p1).into();
         let expected5: BytesN<32> = env.crypto().sha256(&p5).into();
@@ -11101,7 +11178,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"Software");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         client.validate_category(&cat_hash); // should not panic
     }
 
@@ -11142,7 +11219,7 @@ mod tests {
         // Register a 5-level deep category
         let path =
             soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV/AXIOM");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         // Commit IP and assign to deep category
         let ip_hash = BytesN::from_array(&env, &[0x99u8; 32]);
@@ -11164,7 +11241,7 @@ mod tests {
 
         // Register an 8-level deep category
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let ip_hash = BytesN::from_array(&env, &[0x88u8; 32]);
         let ip_id = client.commit_ip(&owner, &ip_hash, &0u32);
@@ -11184,7 +11261,7 @@ mod tests {
 
         // Register 5-level category and assign multiple IPs
         let path = soroban_sdk::Bytes::from_slice(&env, b"Research/AI/ML/NLP/Transformers");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let id1 = client.commit_ip(&owner, &BytesN::from_array(&env, &[0x01u8; 32]), &0u32);
         let id2 = client.commit_ip(&owner, &BytesN::from_array(&env, &[0x02u8; 32]), &0u32);
@@ -11251,7 +11328,7 @@ mod tests {
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"TestCategory");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         client.assign_ip_to_category(&ip_id, &cat_hash);
 
         let ids = client.list_ip_by_category(&owner, &cat_hash);
@@ -11274,8 +11351,8 @@ mod tests {
 
         let p1 = soroban_sdk::Bytes::from_slice(&env, b"CategoryOne");
         let p2 = soroban_sdk::Bytes::from_slice(&env, b"CategoryTwo");
-        let cat1 = client.register_category_path(&p1);
-        let cat2 = client.register_category_path(&p2);
+        let cat1 = client.register_category_path(&Address::generate(&env), &p1);
+        let cat2 = client.register_category_path(&Address::generate(&env), &p2);
 
         client.assign_ip_to_category(&id1, &cat1);
         client.assign_ip_to_category(&id2, &cat2);
@@ -11296,7 +11373,7 @@ mod tests {
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"NoDupCategory");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         client.assign_ip_to_category(&ip_id, &cat_hash);
         client.assign_ip_to_category(&ip_id, &cat_hash); // duplicate call
@@ -11314,7 +11391,7 @@ mod tests {
         let owner = Address::generate(&env);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"EmptyCat");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let ids = client.list_ip_by_category(&owner, &cat_hash);
         assert_eq!(ids.len(), 0);
@@ -12116,8 +12193,8 @@ mod tests {
         let hash = BytesN::from_array(&env, &[0xE1u8; 32]);
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
-        let cat_a = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryA"));
-        let cat_b = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryB"));
+        let cat_a = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryA"));
+        let cat_b = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryB"));
 
         // Assign to cat_a first.
         client.assign_ip_to_category(&ip_id, &cat_a);
@@ -12146,9 +12223,9 @@ mod tests {
         let hash = BytesN::from_array(&env, &[0xE2u8; 32]);
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
-        let cat_a = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatA2xxxx"));
-        let cat_b = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatB2xxxx"));
-        let cat_c = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatC2xxxx"));
+        let cat_a = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatA2xxxx"));
+        let cat_b = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatB2xxxx"));
+        let cat_c = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatC2xxxx"));
 
         client.assign_ip_to_category(&ip_id, &cat_a);
         client.move_ip_category(&ip_id, &cat_a, &cat_b);
@@ -12179,8 +12256,8 @@ mod tests {
         let id1 = client.commit_ip(&owner, &hash1, &0u32);
         let id2 = client.commit_ip(&owner, &hash2, &0u32);
 
-        let cat_from = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat1"));
-        let cat_into = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat1"));
+        let cat_from = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat1"));
+        let cat_into = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat1"));
 
         client.assign_ip_to_category(&id1, &cat_from);
         client.assign_ip_to_category(&id2, &cat_from);
@@ -12215,8 +12292,8 @@ mod tests {
         let id1 = client.commit_ip(&owner, &hash1, &0u32);
         let id2 = client.commit_ip(&owner, &hash2, &0u32);
 
-        let cat_from = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat2x"));
-        let cat_into = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat2x"));
+        let cat_from = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat2x"));
+        let cat_into = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat2x"));
 
         // id1 is in both categories before merge.
         client.assign_ip_to_category(&id1, &cat_from);
