@@ -2012,4 +2012,17 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} must reject unauthenticated reads");
         }
     }
+
+    // ── #1528: transfer records are visible only to involved parties ───────
+
+    #[tokio::test]
+    async fn test_transfer_read_denies_non_party() {
+        let app = build_app();
+        let transfer = transfers::create(transfers::CreateTransferRequest {
+            ip_id: 42, from: "GSELLER".to_string(), to: "GBUYER".to_string(), price: 100,
+        }, 1).unwrap();
+        let resp = app.oneshot(Request::builder().method("GET").uri(format!("/v1/transfers/{}", transfer.id))
+            .header("X-Public-Key", "GOUTSIDER").body(Body::empty()).unwrap()).await.unwrap();
+        assert!([StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&resp.status()), "non-party must not read transfer");
+    }
 }
