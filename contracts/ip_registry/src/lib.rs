@@ -120,6 +120,10 @@ mod emergency_pause_tests;
 #[cfg(test)]
 mod reinstate_tests;
 
+// #1506: get_ip_expiry returns the configured expiry and grace period, or None
+#[cfg(test)]
+mod ip_expiry_getter_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -633,7 +637,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
     "verify_commitment_pow", "verify_ip_merkle_proof", "verify_ownership_challenge", "verify_threshold_signatures",
     "vote_on_dispute",
-    "is_paused", "pause", "reinstate_ip", "unpause",
+    "get_ip_expiry", "is_paused", "pause", "reinstate_ip", "unpause",
 ];
 
 /// Names of every `DataKey` storage-key variant the currently deployed
@@ -8282,6 +8286,23 @@ impl IpRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::ExpiryNotified(ip_id));
+    }
+
+    /// Return the expiry configured by `set_ip_expiry` as `(expiry_timestamp, grace_period_seconds)`.
+    ///
+    /// Returns `None` when no expiry is configured, which is the state after
+    /// `set_ip_expiry` is called with `expiry_timestamp = 0` (#1506).
+    ///
+    /// # Panics
+    ///
+    /// Panics with `IpNotFound` if the IP does not exist.
+    pub fn get_ip_expiry(env: Env, ip_id: u64) -> Option<(u64, u64)> {
+        let record = require_ip_exists(&env, ip_id);
+        if record.expiry_timestamp == 0 {
+            None
+        } else {
+            Some((record.expiry_timestamp, record.grace_period_seconds))
+        }
     }
 
     /// Emit `EXPIRY_TOPIC` once for an IP's expiry transition. Anyone can call.

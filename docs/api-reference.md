@@ -1642,3 +1642,24 @@ Emits `reinst` with topics `(reinst, owner)` and data `(ip_id, reason, revoked_a
 | `IpNotRevoked` | 89 | IP is active, including a second reinstatement of the same IP |
 | `CommitmentHashConflict` | 90 | The commitment hash is held by a different owner, or by another active IP of the same owner |
 
+### `get_ip_expiry` (#1506)
+
+Returns the expiry configured by `set_ip_expiry` as `(expiry_timestamp, grace_period_seconds)`.
+
+#### Signature
+
+```rust
+pub fn get_ip_expiry(env: Env, ip_id: u64) -> Option<(u64, u64)>
+```
+
+#### Returns
+
+- `Some((expiry_timestamp, grace_period_seconds))` when an expiry is configured.
+- `None` when no expiry is configured, including after `set_ip_expiry` is called with `expiry_timestamp = 0`.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `IpNotFound` | 1 | IP does not exist |
+
