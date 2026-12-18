@@ -41,7 +41,13 @@ function filterNotificationsForUser(notifications, preferences) {
   }
 
   return notifications.filter((notification) => {
-    const userPrefs = preferences && preferences[notification.userId];
+    // normalizePreferences returns a Map keyed by userId, so it must be read
+    // with Map.get. Property access would always yield undefined and let every
+    // notification through, ignoring opt-outs (#1454).
+    const userPrefs =
+      preferences instanceof Map
+        ? preferences.get(notification.userId)
+        : preferences && preferences[notification.userId];
     if (!userPrefs) return true;
     const category = notification.category;
     return shouldSendNotification(userPrefs, notification.channel, category);

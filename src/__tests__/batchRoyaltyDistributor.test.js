@@ -361,11 +361,12 @@ describe("settleBeneficiaryPayouts — settlement logic", () => {
     expect(result.paid).toHaveLength(1);
   });
 
-  test("stops settling when maxAmount would be exceeded", () => {
+  test("cap is cumulative: second entry is skipped when the running total would exceed maxAmount", () => {
     const ledgerCopy = JSON.parse(JSON.stringify(ledger));
     const result = settleBeneficiaryPayouts(ledgerCopy, "b1", { maxAmount: 250 });
-    // Should settle first (100) and second (200) but not both if total exceeds
-    expect(result.totalPaid).toBe(300); // actually both fit
+    // 100 fits, then 100 + 200 = 300 exceeds 250, so the 200 entry is skipped (#1455)
+    expect(result.totalPaid).toBe(100);
+    expect(result.paid).toHaveLength(1);
   });
 
   test("returns empty paid array if no matching pending entries", () => {
@@ -379,6 +380,32 @@ describe("settleBeneficiaryPayouts — settlement logic", () => {
     const result = settleBeneficiaryPayouts([], "b1");
     expect(result.paid).toHaveLength(0);
     expect(result.totalPaid).toBe(0);
+  });
+});
+
+describe("settleBeneficiaryPayouts — cumulative cap (#1455)", () => {
+  test("total paid never exceeds maxAmount", () => {
+    const ledger = [100, 100, 100, 100].map((amount) => ({
+      beneficiaryId: "b1",
+      amount,
+      status: "PENDING",
+    }));
+    const result = settleBeneficiaryPayouts(ledger, "b1", { maxAmount: 250 });
+    expect(result.totalPaid).toBeLessThanOrEqual(250);
+    expect(result.totalPaid).toBe(200);
+    expect(result.paid).toHaveLength(2);
+  });
+
+  test("an oversized entry does not stop settlement of smaller later entries", () => {
+    const ledger = [
+      { beneficiaryId: "b1", amount: 500, status: "PENDING" },
+      { beneficiaryId: "b1", amount: 100, status: "PENDING" },
+      { beneficiaryId: "b1", amount: 100, status: "PENDING" },
+    ];
+    const result = settleBeneficiaryPayouts(ledger, "b1", { maxAmount: 250 });
+    expect(result.totalPaid).toBe(200);
+    expect(result.paid.map((e) => e.amount)).toEqual([100, 100]);
+    expect(ledger[0].status).toBe("PENDING");
   });
 });
 
@@ -521,6 +548,53 @@ describe("recordBatchToLedger — recording", () => {
     ];
     const entries = recordBatchToLedger(ledger, dists);
     expect(entries).toHaveLength(1); // only one payout
+  });
+});
+
+describe("recordBatchToLedger — idempotency (#1456)", () => {
+  const distributions = [
+    {
+      swapId: "s1",
+      assetId: "asset-1",
+      payouts: [
+        { beneficiaryId: "b1", amount: 100 },
+        { beneficiaryId: "b2", amount: 50 },
+      ],
+    },
+  ];
+
+  test("retrying the same batch does not change the ledger length", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    const lengthAfterFirst = ledger.length;
+
+    const retry = recordBatchToLedger(ledger, distributions);
+    expect(ledger).toHaveLength(lengthAfterFirst);
+    expect(retry).toHaveLength(0);
+  });
+
+  test("a distribution already recorded as PAID is not recorded again", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    ledger.forEach((e) => (e.status = "PAID"));
+
+    recordBatchToLedger(ledger, distributions);
+    expect(ledger).toHaveLength(2);
+    expect(ledger.every((e) => e.status === "PAID")).toBe(true);
+  });
+
+  test("the same distribution listed twice in one call is recorded once", () => {
+    const ledger = [];
+    const entries = recordBatchToLedger(ledger, [distributions[0], distributions[0]]);
+    expect(entries).toHaveLength(2);
+    expect(ledger).toHaveLength(2);
+  });
+
+  test("a different assetId for the same swap is still recorded", () => {
+    const ledger = [];
+    recordBatchToLedger(ledger, distributions);
+    recordBatchToLedger(ledger, [{ ...distributions[0], assetId: "asset-2" }]);
+    expect(ledger).toHaveLength(4);
   });
 });
 
