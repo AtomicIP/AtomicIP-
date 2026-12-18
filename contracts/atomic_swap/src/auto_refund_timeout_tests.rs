@@ -93,10 +93,12 @@ mod auto_refund_timeout_tests {
         token_id
     }
 
-    fn setup_contract(env: &Env, registry_id: &Address) -> (Address, AtomicSwapClient) {
+    fn setup_contract<'a>(env: &'a Env, registry_id: &Address) -> (Address, AtomicSwapClient<'a>) {
+        env.mock_all_auths();
         let contract_id = env.register(AtomicSwap, ());
         let client = AtomicSwapClient::new(env, &contract_id);
-        client.initialize(registry_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin, registry_id);
         (contract_id, client)
     }
 
