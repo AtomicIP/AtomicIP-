@@ -2957,3 +2957,7 @@ pub async fn extend_session(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "handlers/issue_1531_reveal_auth.rs"]
+mod issue_1531_reveal_auth;
