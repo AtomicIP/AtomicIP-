@@ -645,7 +645,7 @@ fn build_app() -> Router {
         .route("/v1/watchlist", post(handlers::add_to_watchlist).get(handlers::get_watchlist))
         .route("/v1/watchlist/{user_id}/{ip_id}", axum::routing::delete(handlers::remove_from_watchlist))
         .route("/v1/webhooks", post(handlers::register_webhook).get(handlers::list_webhooks).layer(middleware::from_fn(auth::require_auth)))
-        .route("/v1/webhooks/{id}", axum::routing::delete(handlers::unregister_webhook))
+        .route("/v1/webhooks/{id}", axum::routing::delete(handlers::unregister_webhook).layer(middleware::from_fn(auth::require_auth)))
         .route("/v1/swap/marketplace/seller/{seller}", get(handlers::marketplace_by_seller))
         .route("/v1/swap/marketplace/buyer/{buyer}",  get(handlers::marketplace_by_buyer))
         .route("/v1/swap/marketplace/ip/{ip_id}",     get(handlers::marketplace_by_ip))
@@ -1937,6 +1937,44 @@ mod tests {
             transfers::get(created.id).unwrap().status,
             transfers::TransferStatus::Proposed
         );
+    }
+
+    // ── #1526: DELETE /v1/webhooks/{id} requires auth and ownership ──────────
+
+    #[tokio::test]
+    async fn test_webhook_delete_requires_auth_and_ownership() {
+        std::env::set_var("JWT_SECRET", "test-secret-for-webhook-delete-0123456789");
+        let owner = "GOWNER_WEBHOOK_DELETE_TEST";
+        let hook = webhook::register(
+            "https://example.com/hook".to_string(),
+            vec!["*".to_string()],
+            owner.to_string(),
+        );
+        let path = format!("/v1/webhooks/{}", hook.id);
+        let delete = |token: Option<String>| {
+            let mut builder = Request::builder().method("DELETE").uri(&path);
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+
+        // No credentials: rejected by require_auth.
+        let resp = build_app().oneshot(delete(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(webhook::get(hook.id).is_some());
+
+        // Authenticated, but not the owner: 404, and the webhook is kept.
+        let (other_token, _) = auth::issue_tokens("GSOMEONE_ELSE_WEBHOOK_TEST").unwrap();
+        let resp = build_app().oneshot(delete(Some(other_token))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(webhook::get(hook.id).is_some());
+
+        // The owner may delete it.
+        let (owner_token, _) = auth::issue_tokens(owner).unwrap();
+        let resp = build_app().oneshot(delete(Some(owner_token))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(webhook::get(hook.id).is_none());
     }
 
     // ── #1204: CORS allowlist ────────────────────────────────────────────────

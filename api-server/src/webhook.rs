@@ -237,6 +237,22 @@ pub fn unregister(id: Uuid) -> bool {
     }
 }
 
+/// Unregister a webhook only when it belongs to `owner`.
+///
+/// The ownership check and the removal happen in one registry operation, so a
+/// webhook cannot be swapped out between the check and the delete. Returns
+/// `false` both when the ID is unknown and when it belongs to someone else, so
+/// callers can answer 404 in either case without revealing existence.
+pub fn unregister_owned(id: Uuid, owner: &str) -> bool {
+    let removed = REGISTRY
+        .remove_if(&id, |_, config| config.owner == owner)
+        .is_some();
+    if removed {
+        info!(webhook_id = %id, "Webhook unregistered");
+    }
+    removed
+}
+
 /// Look up a webhook by ID.
 pub fn get(id: Uuid) -> Option<WebhookConfig> {
     REGISTRY.get(&id).map(|entry| entry.clone())
@@ -599,7 +615,7 @@ mod tests {
                 .finish();
             let events = vec![SWAP_STATUS_CHANGED_EVENT.to_string()];
             let config = tracing::subscriber::with_default(subscriber, || {
-                register(url.to_string(), events.clone())
+                register(url.to_string(), events.clone(), "GTEST_OWNER".to_string())
             });
             // Registration must still retain the original delivery configuration.
             assert_eq!(config.url, url);
@@ -914,5 +930,25 @@ mod tests {
             id_header.split(':').nth(1).unwrap().trim(),
             config.id.to_string()
         );
+    }
+
+    #[test]
+    fn unregister_owned_removes_only_for_the_owner() {
+        let owner = "GOWNER_1524_TEST".to_string();
+        let config = register("https://example.com/hook".to_string(), vec!["*".to_string()], owner.clone());
+
+        // A different caller cannot delete it, and the webhook survives.
+        assert!(!unregister_owned(config.id, "GINTRUDER_TEST"));
+        assert!(get(config.id).is_some());
+
+        // The owner can delete it, exactly once.
+        assert!(unregister_owned(config.id, &owner));
+        assert!(get(config.id).is_none());
+        assert!(!unregister_owned(config.id, &owner));
+    }
+
+    #[test]
+    fn unregister_owned_unknown_id_is_false() {
+        assert!(!unregister_owned(Uuid::new_v4(), "GANYONE_TEST"));
     }
 }
