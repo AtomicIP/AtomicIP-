@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod validator_network_tests {
-    use soroban_sdk::{testutils::Address as _, Address, Env};
+    use soroban_sdk::{testutils::Address as _, vec, Address, Env};
 
     use crate::{IpRegistry, IpRegistryClient};
 
@@ -11,7 +11,7 @@ mod validator_network_tests {
         IpRegistryClient::new(env, &registry_id)
     }
 
-    fn create_valid_commitment_hash(env: &Env) -> crate::CommitmentHash {
+    fn create_valid_commitment_hash(env: &Env) -> soroban_sdk::BytesN<32> {
         let commitment_data = soroban_sdk::Bytes::from_slice(env, b"validator_commitment");
         env.crypto().sha256(&commitment_data).into()
     }
