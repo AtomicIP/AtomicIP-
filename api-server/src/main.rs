@@ -1999,4 +1999,17 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    // ── #1527: operational admin endpoints must stay private ─────────────
+
+    #[tokio::test]
+    async fn test_admin_alert_and_lifecycle_reads_require_admin_key() {
+        let app = build_app();
+        for path in ["/v1/admin/alerts", "/v1/admin/commitments/lifecycle"] {
+            let resp = app.clone().oneshot(
+                Request::builder().method("GET").uri(path).body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} must reject unauthenticated reads");
+        }
+    }
 }
