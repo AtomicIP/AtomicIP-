@@ -2435,7 +2435,13 @@ pub async fn list_webhooks(
         (status = 404, description = "Webhook not found", body = ErrorResponse),
     )
 )]
-pub async fn unregister_webhook(Path(id): Path<String>) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+///
+/// Requires authentication. Only the webhook's owner may delete it; unknown
+/// and non-owned IDs both return 404 so existence is not leaked.
+pub async fn unregister_webhook(
+    crate::auth::AuthExtension(auth): crate::auth::AuthExtension,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let uuid = uuid::Uuid::parse_str(&id).map_err(|_| (
         StatusCode::BAD_REQUEST,
         Json(ErrorResponse {
@@ -2443,7 +2449,7 @@ pub async fn unregister_webhook(Path(id): Path<String>) -> Result<StatusCode, (S
         }),
     ))?;
 
-    if webhook::unregister(uuid) {
+    if webhook::unregister_owned(uuid, &auth.address) {
         Ok(StatusCode::OK)
     } else {
         Err((

@@ -185,6 +185,19 @@ pub enum ContractError {
     InvalidIncrement = 91,
     /// #1356: `withdraw_refund` called with no refund owed.
     NoPendingRefund = 92,
+    /// #1524: a pool amount or intermediate product does not fit its integer width.
+    PoolAmountOverflow = 93,
+}
+
+/// #1524: unwrap an intermediate pool result, or panic with `PoolAmountOverflow`.
+/// Every checked operation on pool amounts goes through this so overflow always
+/// reports the same structured error.
+fn pool_math<T>(env: &Env, value: Option<T>) -> T {
+    value.unwrap_or_else(|| {
+        env.panic_with_error(Error::from_contract_error(
+            ContractError::PoolAmountOverflow as u32,
+        ))
+    })
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -5859,28 +5872,29 @@ impl AtomicSwap {
     ///
     /// Output follows x·y = k: `ip_out = ip_reserve * amount / (token_reserve + amount)`.
     /// Returns `true` when the trade executes. Returns `false`, with no transfer
-    /// and no state change, when the output would be zero or the price impact
-    /// exceeds the pool's `max_slippage_bps`.
+    /// and no state change, when `amount` is not positive, the output would be
+    /// zero, or the price impact exceeds the pool's `max_slippage_bps`.
+    ///
+    /// #1524: `amount` is `i128`, the same width as token reserves and
+    /// `withdraw_liquidity`. Overflow in the intermediate math, or in the IP-unit
+    /// totals, panics with `PoolAmountOverflow` rather than returning `false`, so
+    /// a caller cannot mistake an overflow for a slippage rejection.
     ///
     /// `buyer` is the signer paying the tokens. The issue sketch omitted it, but
     /// the trade cannot be authorized or funded without it.
-    pub fn swap_via_pool(env: Env, buyer: Address, commitment_id: u64, amount: u64) -> bool {
+    pub fn swap_via_pool(env: Env, buyer: Address, commitment_id: u64, amount: i128) -> bool {
         require_not_paused(&env);
         buyer.require_auth();
         let mut pool = Self::load_pool(&env, commitment_id);
 
-        if amount == 0 {
+        if amount <= 0 {
             return false;
         }
-        let token_in = amount as i128;
-        let ip_reserve = pool.ip_reserve as i128;
+        let token_in = amount;
+        let ip_reserve = i128::from(pool.ip_reserve);
 
-        let Some(numerator) = ip_reserve.checked_mul(token_in) else {
-            return false;
-        };
-        let Some(new_token_reserve) = pool.token_reserve.checked_add(token_in) else {
-            return false;
-        };
+        let numerator = pool_math(&env, ip_reserve.checked_mul(token_in));
+        let new_token_reserve = pool_math(&env, pool.token_reserve.checked_add(token_in));
         let ip_out = numerator / new_token_reserve;
         if ip_out <= 0 || ip_out > ip_reserve {
             return false;
@@ -5888,19 +5902,19 @@ impl AtomicSwap {
 
         // Price impact against the pre-trade spot price (ideal = amount * ip / token).
         let ideal = numerator / pool.token_reserve;
-        let Some(impact_numerator) = (ideal - ip_out).checked_mul(10_000) else {
-            return false;
-        };
+        let impact_numerator = pool_math(&env, (ideal - ip_out).checked_mul(10_000));
         let impact_bps = impact_numerator / ideal;
-        if impact_bps > pool.max_slippage_bps as i128 {
+        if impact_bps > i128::from(pool.max_slippage_bps) {
             return false;
         }
 
+        // IP units are stored as u64; `ip_out <= ip_reserve` already fits, so this
+        // conversion is a checked guard rather than an expected failure.
+        let ip_out_units = pool_math(&env, u64::try_from(ip_out).ok());
+
         let holdings_key = DataKey::PoolHoldings(commitment_id, buyer.clone());
         let held: u64 = env.storage().persistent().get(&holdings_key).unwrap_or(0);
-        let Some(new_held) = held.checked_add(ip_out as u64) else {
-            return false;
-        };
+        let new_held = pool_math(&env, held.checked_add(ip_out_units));
 
         token::Client::new(&env, &pool.token).transfer(
             &buyer,
@@ -5909,7 +5923,7 @@ impl AtomicSwap {
         );
 
         pool.token_reserve = new_token_reserve;
-        pool.ip_reserve -= ip_out as u64;
+        pool.ip_reserve -= ip_out_units;
         Self::save_pool(&env, &pool);
 
         env.storage().persistent().set(&holdings_key, &new_held);
@@ -5923,7 +5937,7 @@ impl AtomicSwap {
                 commitment_id,
                 buyer,
                 token_in,
-                ip_out: ip_out as u64,
+                ip_out: ip_out_units,
                 ip_reserve: pool.ip_reserve,
                 token_reserve: pool.token_reserve,
             },
@@ -6013,21 +6027,27 @@ impl AtomicSwap {
     }
 
     /// #1088: Pool reserve ratio as token units per IP unit, scaled by 1_000_000.
-    /// Returns 0 when the pool has no IP left to sell.
+    /// Returns 0 when the pool has no IP left to sell. Panics with
+    /// `PoolAmountOverflow` if the scaled numerator does not fit in `i128`.
     pub fn get_pool_price(env: Env, commitment_id: u64) -> i128 {
         let pool = Self::load_pool(&env, commitment_id);
         if pool.ip_reserve == 0 {
             return 0;
         }
-        pool.token_reserve.saturating_mul(1_000_000) / pool.ip_reserve as i128
+        let scaled = pool_math(&env, pool.token_reserve.checked_mul(1_000_000));
+        scaled / i128::from(pool.ip_reserve)
     }
 
-    /// #1088: IP units a buyer has acquired from a pool.
-    pub fn get_pool_holdings(env: Env, commitment_id: u64, buyer: Address) -> u64 {
-        env.storage()
+    /// #1088: IP units a buyer has acquired from a pool. Returned as `i128` to
+    /// match the other pool amounts (#1524); the stored value is `u64`, and
+    /// widening it is lossless.
+    pub fn get_pool_holdings(env: Env, commitment_id: u64, buyer: Address) -> i128 {
+        let held: u64 = env
+            .storage()
             .persistent()
             .get(&DataKey::PoolHoldings(commitment_id, buyer))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        i128::from(held)
     }
 
     fn load_pool(env: &Env, commitment_id: u64) -> LiquidityPool {

@@ -10,7 +10,9 @@ mod tests {
         Address, Env,
     };
 
-    use crate::{AtomicSwap, AtomicSwapClient};
+    use soroban_sdk::Error;
+
+    use crate::{AtomicSwap, AtomicSwapClient, ContractError, DataKey};
 
     const COMMITMENT: u64 = 7;
     const IP_RESERVE: u64 = 1_000;
@@ -142,6 +144,70 @@ mod tests {
     fn test_swap_on_missing_pool_panics() {
         let f = fixture_with_pool();
         f.client().swap_via_pool(&f.buyer, &999, &10);
+    }
+
+    // ── #1524: pool amount width and overflow boundaries ─────────────────────
+
+    fn overflow_error() -> Error {
+        Error::from_contract_error(ContractError::PoolAmountOverflow as u32)
+    }
+
+    /// Set a buyer's stored IP-unit holdings directly, to exercise u64 limits.
+    fn set_holdings(f: &Fixture, units: u64) {
+        f.env.as_contract(&f.contract_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .set(&DataKey::PoolHoldings(COMMITMENT, f.buyer.clone()), &units);
+        });
+    }
+
+    #[test]
+    fn test_holdings_at_u64_max_are_reported_without_truncation() {
+        let f = fixture_with_pool();
+        set_holdings(&f, u64::MAX);
+        assert_eq!(
+            f.client().get_pool_holdings(&COMMITMENT, &f.buyer),
+            i128::from(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn test_swap_with_u64_max_amount_is_rejected_by_slippage_not_overflow() {
+        // u64::MAX tokens fits comfortably in i128 intermediate math, so the trade
+        // is refused by the slippage cap with `false` and no state change.
+        let f = fixture_with_pool();
+        let before = f.client().get_liquidity_pool(&COMMITMENT).unwrap();
+        assert!(!f.client().swap_via_pool(&f.buyer, &COMMITMENT, &i128::from(u64::MAX)));
+        assert_eq!(f.client().get_liquidity_pool(&COMMITMENT).unwrap(), before);
+    }
+
+    #[test]
+    fn test_swap_with_i128_max_amount_reports_structured_overflow() {
+        let f = fixture_with_pool();
+        let result = f.client().try_swap_via_pool(&f.buyer, &COMMITMENT, &i128::MAX);
+        assert_eq!(result, Err(Ok(overflow_error())));
+        assert_eq!(f.client().get_pool_holdings(&COMMITMENT, &f.buyer), 0);
+    }
+
+    #[test]
+    fn test_holdings_that_would_wrap_report_structured_overflow() {
+        let f = fixture_with_pool();
+        // A 100-token swap yields 9 IP units; adding them to u64::MAX - 1 would wrap.
+        set_holdings(&f, u64::MAX - 1);
+        let before = f.client().get_liquidity_pool(&COMMITMENT).unwrap();
+        let result = f.client().try_swap_via_pool(&f.buyer, &COMMITMENT, &100);
+        assert_eq!(result, Err(Ok(overflow_error())));
+        // The failed trade must not have moved reserves or funds.
+        assert_eq!(f.client().get_liquidity_pool(&COMMITMENT).unwrap(), before);
+        assert_eq!(f.token().balance(&f.contract_id), TOKEN_RESERVE);
+    }
+
+    #[test]
+    fn test_non_positive_amount_returns_false() {
+        let f = fixture_with_pool();
+        assert!(!f.client().swap_via_pool(&f.buyer, &COMMITMENT, &-1));
+        assert!(!f.client().swap_via_pool(&f.buyer, &COMMITMENT, &i128::MIN));
     }
 
     #[test]
