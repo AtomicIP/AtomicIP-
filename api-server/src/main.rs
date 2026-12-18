@@ -2025,4 +2025,13 @@ mod tests {
             .header("X-Public-Key", "GOUTSIDER").body(Body::empty()).unwrap()).await.unwrap();
         assert!([StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&resp.status()), "non-party must not read transfer");
     }
+
+    // ── #1529: portfolio holdings require owner or admin authorization ─────
+
+    #[tokio::test]
+    async fn test_portfolio_reads_require_owner_or_admin() {
+        let app = build_app();
+        let resp = app.oneshot(Request::builder().method("GET").uri("/v1/portfolio/GOWNER").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "unauthenticated portfolio read must be rejected");
+    }
 }
