@@ -597,6 +597,16 @@ pub struct InsurancePoolFundedEvent {
     pub new_balance: i128,
 }
 
+/// #1516: emitted when unreserved insurance pool funds leave the pool.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsurancePoolWithdrawnEvent {
+    pub token: Address,
+    pub recipient: Address,
+    pub amount: i128,
+    pub new_balance: i128,
+}
+
 // ── Rollback Event ────────────────────────────────────────────────────────────
 
 #[contracttype]
