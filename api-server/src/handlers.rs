@@ -2961,3 +2961,7 @@ pub async fn extend_session(
 #[cfg(test)]
 #[path = "handlers/issue_1531_reveal_auth.rs"]
 mod issue_1531_reveal_auth;
+
+#[cfg(test)]
+#[path = "handlers/issue_1532_export_authorization.rs"]
+mod issue_1532_export_authorization;
