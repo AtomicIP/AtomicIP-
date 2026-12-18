@@ -102,6 +102,10 @@ mod admin_handover_tests;
 #[cfg(test)]
 mod arbitration_stake_tests;
 
+// #1508: paginated reads for IP access grants
+#[cfg(test)]
+mod access_grant_pagination_tests;
+
 // ── Error Codes ────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -361,6 +365,11 @@ pub const MAX_ANON_BATCH_COMMIT: u32 = MAX_BATCH_COMMIT;
 
 /// #1160: Maximum anonymous commitments accepted per ledger across all callers.
 pub const MAX_ANON_COMMITS_PER_LEDGER: u32 = 500;
+
+/// #1508: Maximum number of access grants returned by one
+/// `get_ip_access_grants_page` call. A requested `limit` of 0 or above this
+/// value is clamped to it.
+pub const MAX_ACCESS_GRANTS_PAGE: u32 = 100;
 
 fn commitment_hash(
     env: &Env,
@@ -4763,12 +4772,55 @@ impl IpRegistry {
     }
 
     /// Get all access grants for an IP.
+    ///
+    /// **Unbounded:** returns every grant in one value, so the result size and
+    /// read cost grow with the number of grants on the IP. Use
+    /// `get_ip_access_grants_page` when the grant set may be large.
     pub fn get_ip_access_grants(env: Env, ip_id: u64) -> Vec<IpAccessGrant> {
         require_ip_exists(&env, ip_id);
         env.storage()
             .persistent()
             .get(&DataKey::IpAccessGrants(ip_id))
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// Get one page of access grants for an IP (#1508).
+    ///
+    /// Grants are returned in the order they were first granted, starting at
+    /// index `start`. At most `limit` grants are returned, and `limit` is capped
+    /// at `MAX_ACCESS_GRANTS_PAGE` (100); a `limit` of 0 is treated as the cap.
+    ///
+    /// A `start` at or past the end returns an empty Vec. A page shorter than the
+    /// requested size means there are no further grants.
+    pub fn get_ip_access_grants_page(
+        env: Env,
+        ip_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Vec<IpAccessGrant> {
+        require_ip_exists(&env, ip_id);
+        let grants: Vec<IpAccessGrant> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::IpAccessGrants(ip_id))
+            .unwrap_or(Vec::new(&env));
+
+        let limit = if limit == 0 || limit > MAX_ACCESS_GRANTS_PAGE {
+            MAX_ACCESS_GRANTS_PAGE
+        } else {
+            limit
+        };
+        let end = start.saturating_add(limit).min(grants.len());
+
+        let mut page = Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(grant) = grants.get(i) {
+                page.push_back(grant);
+            }
+            i += 1;
+        }
+        page
     }
 
     /// Check whether `grantee` has at least `required_level` access to `ip_id`.
