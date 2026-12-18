@@ -28,6 +28,8 @@ mod contingency_tests;
 #[cfg(test)]
 mod auction_swap_lock_tests;
 mod swap_acceptance_guard_tests;
+#[cfg(test)]
+mod supported_token_tests;
 mod required_approvals_bound_tests;
 #[cfg(test)]
 mod referrer_validation_tests;
@@ -185,6 +187,10 @@ pub enum ContractError {
     InvalidIncrement = 91,
     /// #1356: `withdraw_refund` called with no refund owed.
     NoPendingRefund = 92,
+    /// #1520: `remove_supported_token` cannot yet remove a non-default token.
+    /// Removal needs an in-flight swap index per token, which does not exist,
+    /// so the call is refused instead of reporting a silent success.
+    TokenRemovalUnsupported = 93,
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -3103,8 +3109,10 @@ impl AtomicSwap {
             return Err(ContractError::UnauthorizedUpg);
         }
 
-        // Removal of non-default tokens is a future enhancement.
-        Ok(())
+        // #1520: Removal of non-default tokens is not implemented. Swaps record
+        // their token by address and there is no per-token in-flight index to
+        // guard against, so refuse explicitly rather than report a no-op success.
+        Err(ContractError::TokenRemovalUnsupported)
     }
 
     /// Read a swap record. Returns `None` if the swap_id does not exist.
