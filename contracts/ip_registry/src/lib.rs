@@ -46,6 +46,9 @@ mod benchmarks;
 mod snapshot_tests;
 
 #[cfg(test)]
+mod snapshot_pagination_tests;
+
+#[cfg(test)]
 mod differential_tests;
 
 #[cfg(test)]
@@ -265,6 +268,10 @@ pub enum ContractError {
     AlreadyVoted = 86,
     /// #1370: Not enough arbitrators have voted to finalize the case.
     ArbitrationQuorumNotMet = 87,
+    /// #1502: `take_commitment_snapshot` page size is zero or above `MAX_SNAPSHOT_PAGE_SIZE`.
+    InvalidSnapshotLimit = 88,
+    /// #1502: `start_ip_id` does not match the resume cursor of the snapshot in progress.
+    SnapshotCursorMismatch = 89,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -516,6 +523,7 @@ pub enum DataKey {
     // Issue #1071: Non-existence proof accumulator snapshots
     MerkleSnapshot(u64),          // maps snapshot_id -> MerkleSnapshotRecord (timestamp + root)
     NextSnapshotId,               // monotonic snapshot counter
+    PendingSnapshot,              // #1502: the paginated snapshot in progress (at most one)
     // Issue #1072: Hierarchical access control delegation
     AccessDelegation(u64, Address), // maps (ip_id, delegate) -> AccessDelegation record
     AccessDelegationList(u64),    // maps ip_id -> Vec<Address> of all delegates
@@ -975,6 +983,47 @@ pub struct MerkleSnapshotRecord {
     pub commitment_count: u32,
     /// Highest IP ID covered by this snapshot (IDs are monotonic).
     pub max_ip_id: u64,
+}
+
+/// #1502: Maximum number of IP records one `take_commitment_snapshot` call may read.
+///
+/// Soroban applies a per-transaction footprint cap of 100 ledger entries (reads
+/// plus writes) and 50 written entries on mainnet. A page reads `limit` records and
+/// also touches about 4 bookkeeping entries, so 90 keeps every call under 100.
+/// See docs/soroban-resource-limits.md.
+pub const MAX_SNAPSHOT_PAGE_SIZE: u32 = 90;
+
+/// #1502: Result of one `take_commitment_snapshot` call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotPage {
+    /// ID the snapshot will have (or has, once `finalized` is true).
+    pub snapshot_id: u64,
+    /// Resume cursor: pass as `start_ip_id` to the next call. Meaningless once finalized.
+    pub next_start_ip_id: u64,
+    /// True on the page that wrote the `MerkleSnapshotRecord`.
+    pub finalized: bool,
+}
+
+/// #1502: Streaming Merkle accumulator for a snapshot that spans several calls.
+///
+/// `slots[l]` holds an unpaired node at tree level `l` when bit `l` of `occupied`
+/// is set. This is a binary counter over the leaves, so the state never holds
+/// more than 64 hashes regardless of how many IPs are registered.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSnapshotState {
+    pub snapshot_id: u64,
+    /// Ledger timestamp of the first page, recorded on the final snapshot.
+    pub timestamp: u64,
+    /// Highest IP ID covered, frozen when the snapshot began.
+    pub max_ip_id: u64,
+    /// Next IP ID to scan (resume cursor).
+    pub next_ip_id: u64,
+    /// Number of commitment hashes absorbed so far.
+    pub leaf_count: u64,
+    pub occupied: u64,
+    pub slots: Vec<BytesN<32>>,
 }
 
 /// A proof that `data_hash` was not committed before `claimed_before`.
@@ -8911,52 +8960,112 @@ impl IpRegistry {
 
     /// Take an accumulated Merkle snapshot of every commitment hash registered so far.
     ///
-    /// Anyone can call this to anchor the current state of the commitment set.
-    /// Non-existence proofs reference a snapshot to claim "this data_hash was not
-    /// in the commitment set at snapshot time".
+    /// #1502: The snapshot is built over several calls so that no single call
+    /// reads the whole registry. Each call scans at most `limit` IP records
+    /// starting at `start_ip_id`:
     ///
-    /// # Returns
+    /// 1. The first call passes `start_ip_id = 1`. It fixes the set of IPs the
+    ///    snapshot covers (IDs `1..=max_ip_id`, read once), so registrations made
+    ///    while the snapshot is in progress are not included.
+    /// 2. Each call returns `next_start_ip_id`. Pass it to the following call.
+    /// 3. The call that scans past `max_ip_id` finalizes the snapshot: it writes
+    ///    the `MerkleSnapshotRecord`, advances the snapshot counter and returns
+    ///    `finalized = true`.
     ///
-    /// The snapshot ID assigned to this snapshot.
-    pub fn take_commitment_snapshot(env: Env) -> u64 {
-        let snapshot_id: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::NextSnapshotId)
-            .unwrap_or(1);
-
-        let next_ip_id: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::NextId)
-            .unwrap_or(1);
-        let max_ip_id = next_ip_id.saturating_sub(1);
-
-        // Accumulate every registered commitment hash (in ID order) into a binary Merkle tree
-        let mut hashes: Vec<BytesN<32>> = Vec::new(&env);
-        for ip_id in 1..=max_ip_id {
-            if let Some(rec) = env
-                .storage()
-                .persistent()
-                .get::<_, IpRecord>(&DataKey::IpRecord(ip_id))
-            {
-                hashes.push_back(rec.commitment_hash);
-            }
+    /// The root is identical to the one-shot construction, so non-existence
+    /// proofs issued before this change still verify. Only one snapshot can be in
+    /// progress at a time. Once it finalizes, the next snapshot starts at ID 1.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `InvalidSnapshotLimit` if `limit` is 0 or exceeds
+    /// `MAX_SNAPSHOT_PAGE_SIZE`.
+    /// Panics with `SnapshotCursorMismatch` if `start_ip_id` is not the resume
+    /// cursor of the snapshot in progress, or is not 1 when none is in progress.
+    pub fn take_commitment_snapshot(env: Env, start_ip_id: u64, limit: u32) -> SnapshotPage {
+        if limit == 0 || limit > MAX_SNAPSHOT_PAGE_SIZE {
+            panic_with_error!(&env, ContractError::InvalidSnapshotLimit);
         }
-        let commitment_count = hashes.len();
-        let merkle_root = if hashes.is_empty() {
-            BytesN::from_array(&env, &[0u8; 32])
-        } else {
-            Self::compute_merkle_root(&env, &hashes)
-        };
-        let timestamp = env.ledger().timestamp();
 
+        let mut state: PendingSnapshotState = match env
+            .storage()
+            .persistent()
+            .get::<_, PendingSnapshotState>(&DataKey::PendingSnapshot)
+        {
+            Some(pending) => {
+                if start_ip_id != pending.next_ip_id {
+                    panic_with_error!(&env, ContractError::SnapshotCursorMismatch);
+                }
+                pending
+            }
+            None => {
+                if start_ip_id != 1 {
+                    panic_with_error!(&env, ContractError::SnapshotCursorMismatch);
+                }
+                let snapshot_id: u64 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::NextSnapshotId)
+                    .unwrap_or(1);
+                let next_ip_id: u64 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::NextId)
+                    .unwrap_or(1);
+                PendingSnapshotState {
+                    snapshot_id,
+                    timestamp: env.ledger().timestamp(),
+                    max_ip_id: next_ip_id.saturating_sub(1),
+                    next_ip_id: 1,
+                    leaf_count: 0,
+                    occupied: 0,
+                    slots: Vec::new(&env),
+                }
+            }
+        };
+
+        if state.next_ip_id <= state.max_ip_id {
+            let last = state
+                .max_ip_id
+                .min(state.next_ip_id.saturating_add(u64::from(limit) - 1));
+            for ip_id in state.next_ip_id..=last {
+                if let Some(rec) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, IpRecord>(&DataKey::IpRecord(ip_id))
+                {
+                    Self::frontier_push(&env, &mut state, rec.commitment_hash);
+                }
+            }
+            state.next_ip_id = last + 1;
+        }
+
+        if state.next_ip_id <= state.max_ip_id {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PendingSnapshot, &state);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PendingSnapshot,
+                LEDGER_BUMP,
+                LEDGER_BUMP,
+            );
+            return SnapshotPage {
+                snapshot_id: state.snapshot_id,
+                next_start_ip_id: state.next_ip_id,
+                finalized: false,
+            };
+        }
+
+        let merkle_root = Self::frontier_root(&env, &state);
+        let commitment_count =
+            u32::try_from(state.leaf_count).expect("commitment count exceeds u32");
+        let snapshot_id = state.snapshot_id;
         let snapshot = MerkleSnapshotRecord {
             snapshot_id,
             merkle_root: merkle_root.clone(),
-            timestamp,
+            timestamp: state.timestamp,
             commitment_count,
-            max_ip_id,
+            max_ip_id: state.max_ip_id,
         };
 
         env.storage()
@@ -8975,12 +9084,93 @@ impl IpRegistry {
             .persistent()
             .extend_ttl(&DataKey::NextSnapshotId, LEDGER_BUMP, LEDGER_BUMP);
 
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingSnapshot);
+
         env.events().publish(
             (symbol_short!("snap_new"), snapshot_id),
-            (merkle_root, timestamp, commitment_count),
+            (merkle_root, state.timestamp, commitment_count),
         );
 
-        snapshot_id
+        SnapshotPage {
+            snapshot_id,
+            next_start_ip_id: state.next_ip_id,
+            finalized: true,
+        }
+    }
+
+    /// #1502: Hash of an ordered pair. Matches one parent step of `compute_merkle_root`.
+    fn merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let mut combined = soroban_sdk::Bytes::new(env);
+        combined.append(&left.clone().into());
+        combined.append(&right.clone().into());
+        env.crypto().sha256(&combined).into()
+    }
+
+    /// #1502: Absorb one leaf into the binary-counter frontier.
+    fn frontier_push(env: &Env, state: &mut PendingSnapshotState, leaf: BytesN<32>) {
+        let mut carry = leaf;
+        let mut level: u32 = 0;
+        loop {
+            let bit = 1u64 << level;
+            if state.occupied & bit != 0 {
+                // A left sibling is waiting at this level: combine and move up.
+                let left = state.slots.get(level).unwrap();
+                carry = Self::merkle_pair(env, &left, &carry);
+                state.occupied &= !bit;
+                level += 1;
+            } else {
+                while state.slots.len() <= level {
+                    state
+                        .slots
+                        .push_back(BytesN::from_array(env, &[0u8; 32]));
+                }
+                state.slots.set(level, carry);
+                state.occupied |= bit;
+                break;
+            }
+        }
+        state.leaf_count += 1;
+    }
+
+    /// #1502: Root over the absorbed leaves, identical to `compute_merkle_root`.
+    ///
+    /// Walks the levels bottom-up. `carry` is the node appended at the current level
+    /// by the level below it. An unpaired last node is paired with itself, as in
+    /// `compute_merkle_root`.
+    fn frontier_root(env: &Env, state: &PendingSnapshotState) -> BytesN<32> {
+        if state.leaf_count == 0 {
+            return BytesN::from_array(env, &[0u8; 32]);
+        }
+
+        let mut carry: Option<BytesN<32>> = None;
+        let mut size: u64 = state.leaf_count;
+        let mut level: u32 = 0;
+        loop {
+            let bit = 1u64 << level;
+            let pending = if state.occupied & bit != 0 {
+                state.slots.get(level)
+            } else {
+                None
+            };
+
+            if size == 1 {
+                return carry
+                    .or(pending)
+                    .expect("frontier holds the root at the top level");
+            }
+
+            carry = match (carry, pending) {
+                (Some(c), Some(p)) => Some(Self::merkle_pair(env, &p, &c)),
+                (Some(c), None) => Some(Self::merkle_pair(env, &c, &c)),
+                (None, Some(p)) => Some(Self::merkle_pair(env, &p, &p)),
+                (None, None) => None,
+            };
+
+            size = size.div_ceil(2);
+            level += 1;
+        }
     }
 
     /// Generate a proof that `data_hash` was not committed before `timestamp`.
