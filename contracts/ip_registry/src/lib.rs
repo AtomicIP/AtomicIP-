@@ -104,6 +104,9 @@ mod licensee_index_tests;
 #[cfg(test)]
 mod archive_unarchive_tests;
 
+#[cfg(test)]
+mod snapshot_cooldown_tests;
+
 // #1367 / #1368 / #1369 / #1370: arbitration voting, finalization and stake ownership
 #[cfg(test)]
 mod arbitration_stake_tests;
@@ -242,6 +245,8 @@ pub enum ContractError {
     CommitmentArchived = 68,
     /// #1513: The archive was applied by admin policy and the owner cannot lift it.
     ArchivePolicyLocked = 88,
+    /// #1514: A snapshot was taken fewer ledgers ago than the configured cooldown.
+    SnapshotCooldownActive = 89,
     /// Write-once notarization: the IP already has a notary signature.
     AlreadyNotarized = 60,
     /// #1150: Access level must be 1, 2 or 3.
@@ -293,6 +298,11 @@ pub const MAX_CHALLENGE_TTL_SECONDS: u64 = 7 * 86_400;
 /// Issue #1386: Maximum number of distinct licensees a single IP can hold.
 /// Bounds the size of the `IpLicenses(ip_id)` vector loaded on every read.
 pub const MAX_LICENSEES_PER_IP: u32 = 100;
+
+/// #1514: Default number of ledgers `take_commitment_snapshot` must wait after
+/// the previous snapshot (about one day at roughly 5 seconds per ledger).
+/// `set_snapshot_cooldown` overrides it; 0 disables the cooldown.
+pub const DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS: u32 = 17_280;
 
 /// Issue #1383: Period, in seconds, that `batch_renew_ip` adds to an IP's
 /// `expiry_timestamp` (365 days).
@@ -546,6 +556,11 @@ pub enum DataKey {
     /// #1513: Set when an archive was applied by `archive_by_policy`. Such an
     /// archive cannot be reversed by `unarchive_commitment`.
     ArchivedByPolicy(u64),
+    /// #1514: Admin-set minimum number of ledgers between two snapshots.
+    /// Absent means `DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS`.
+    SnapshotCooldownLedgers,
+    /// #1514: Ledger sequence at which the most recent snapshot was taken.
+    LastSnapshotLedger,
 }
 
 // ── Upgrade Compatibility Manifest (#791) ───────────────────────────────────
@@ -600,7 +615,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "get_ip_notary_signature", "get_ip_strength", "get_ip_suggested_price", "get_ip_version_chain",
     "get_pending_upgrade", "get_upgrade_timelock", "get_notary_key_at", "get_notary_key_history",
     "get_linked_commitments",
-    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_licenses_for_licensee", "get_ownership_challenge",
+    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_licenses_for_licensee", "get_ownership_challenge", "get_snapshot_cooldown",
     "get_partial_disclosure", "get_pow_difficulty", "get_renewal_count", "get_reputation",
     "get_stake", "get_threshold_config", "get_threshold_signatures", "grant_ip_access",
     "grant_license", "initialize", "initiate_dispute", "is_delegate",
@@ -609,7 +624,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "notarize_ip_timestamp", "open_arbitration", "register_category_path", "release_batch_escrow",
     "remove_co_owner", "renew_ip", "renew_ip_commitment", "require_threshold_signatures",
     "resolve_dispute", "respond_to_ownership_challenge", "reveal_and_verify_commitments", "reveal_partial",
-    "revoke_delegation", "revoke_ip", "revoke_ip_access", "revoke_license",
+    "revoke_delegation", "revoke_ip", "revoke_ip_access", "revoke_license", "set_snapshot_cooldown",
     "rotate_commitment_key", "set_batch_metadata", "set_commitment_compression",
     "set_ip_expiry", "set_ip_suggested_price", "set_notary_public_key", "slash_stake",
     "stake_commitment", "submit_dispute_evidence", "transfer_ip", "transfer_ip_ownership",
@@ -9031,6 +9046,38 @@ impl IpRegistry {
             .unwrap_or(soroban_sdk::Vec::new(&env))
     }
 
+    // ── Issue #1514: Snapshot cooldown ────────────────────────────────────────
+
+    /// #1514: Set the minimum number of ledgers that must pass between two
+    /// `take_commitment_snapshot` calls. Admin-only. `0` disables the cooldown.
+    pub fn set_snapshot_cooldown(env: Env, ledgers: u32) {
+        Self::require_admin(&env).require_auth();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SnapshotCooldownLedgers, &ledgers);
+        env.storage().persistent().extend_ttl(
+            &DataKey::SnapshotCooldownLedgers,
+            LEDGER_BUMP,
+            LEDGER_BUMP,
+        );
+
+        env.events()
+            .publish((symbol_short!("snap_cd"),), ledgers);
+    }
+
+    /// #1514: Current snapshot cooldown in ledgers (the default if never set).
+    pub fn get_snapshot_cooldown(env: Env) -> u32 {
+        Self::snapshot_cooldown_ledgers(&env)
+    }
+
+    fn snapshot_cooldown_ledgers(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SnapshotCooldownLedgers)
+            .unwrap_or(DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS)
+    }
+
     // ── Issue #1071: Commitment Proof of Non-Existence ────────────────────────
 
     /// Take an accumulated Merkle snapshot of every commitment hash registered so far.
@@ -9043,6 +9090,21 @@ impl IpRegistry {
     ///
     /// The snapshot ID assigned to this snapshot.
     pub fn take_commitment_snapshot(env: Env) -> u64 {
+        // #1514: rate-limit snapshots so anyone cannot grow storage without bound.
+        let now_ledger = env.ledger().sequence();
+        let cooldown = Self::snapshot_cooldown_ledgers(&env);
+        if let Some(last) = env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::LastSnapshotLedger)
+        {
+            if now_ledger.saturating_sub(last) < cooldown {
+                env.panic_with_error(Error::from_contract_error(
+                    ContractError::SnapshotCooldownActive as u32,
+                ));
+            }
+        }
+
         let snapshot_id: u64 = env
             .storage()
             .persistent()
@@ -9098,6 +9160,13 @@ impl IpRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::NextSnapshotId, LEDGER_BUMP, LEDGER_BUMP);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::LastSnapshotLedger, &now_ledger);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::LastSnapshotLedger, LEDGER_BUMP, LEDGER_BUMP);
 
         env.events().publish(
             (symbol_short!("snap_new"), snapshot_id),
