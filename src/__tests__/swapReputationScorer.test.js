@@ -179,6 +179,28 @@ describe("persistence", () => {
       expect(getPersistedReputationScore("nobody", store)).toBeNull();
       expect(fs.existsSync(filePath)).toBe(false);
     });
+
+    test("a crash mid-write leaves the previous file intact (#1560)", () => {
+      const store = new FileReputationStore(filePath);
+      persistReputationScore({ participantId: "p1", history: makeHistory(20) }, store, NOW);
+      const before = fs.readFileSync(filePath, "utf8");
+
+      // Simulate the process dying after the temp file is written but before the rename.
+      const fsyncSpy = jest.spyOn(fs, "fsyncSync").mockImplementation(() => {
+        throw new Error("simulated crash");
+      });
+      try {
+        expect(() =>
+          persistReputationScore({ participantId: "p2", history: makeHistory(3) }, store, NOW)
+        ).toThrow("simulated crash");
+      } finally {
+        fsyncSpy.mockRestore();
+      }
+
+      expect(fs.readFileSync(filePath, "utf8")).toBe(before);
+      expect(new FileReputationStore(filePath).getAll().map((r) => r.participantId)).toEqual(["p1"]);
+      expect(fs.readdirSync(path.dirname(filePath)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    });
   });
 
   test("persistReputationScore throws without a valid store", () => {
