@@ -180,6 +180,31 @@ describe("persistence", () => {
       expect(fs.existsSync(filePath)).toBe(false);
     });
 
+    test("a corrupt file is moved aside, logged, and the store starts empty (#1559)", () => {
+      const corrupt = '{"p1": {"participantId": "p1", "sco';
+      fs.writeFileSync(filePath, corrupt);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const store = new FileReputationStore(filePath);
+        expect(store.getAll()).toEqual([]);
+        expect(getPersistedReputationScore("p1", store)).toBeNull();
+
+        // The original bytes are preserved under a timestamped backup name.
+        const backups = fs
+          .readdirSync(path.dirname(filePath))
+          .filter((f) => f.startsWith("scores.json.corrupt-"));
+        expect(backups).toHaveLength(1);
+        expect(fs.readFileSync(path.join(path.dirname(filePath), backups[0]), "utf8")).toBe(corrupt);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(filePath));
+
+        // The store is usable again after recovery.
+        persistReputationScore({ participantId: "p2", history: makeHistory(3) }, store, NOW);
+        expect(new FileReputationStore(filePath).getAll().map((r) => r.participantId)).toEqual(["p2"]);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
     test("a crash mid-write leaves the previous file intact (#1560)", () => {
       const store = new FileReputationStore(filePath);
       persistReputationScore({ participantId: "p1", history: makeHistory(20) }, store, NOW);
