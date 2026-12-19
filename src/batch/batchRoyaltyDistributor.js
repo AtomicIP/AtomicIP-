@@ -107,6 +107,7 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
   if (!beneficiaryId) throw new TypeError("beneficiaryId is required.");
 
   const maxAmount = options.maxAmount ?? Infinity;
+  const paidAt = new Date(options.now ?? Date.now()).toISOString();
   const paid = [];
 
   for (const entry of ledger) {
@@ -115,18 +116,18 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
     if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
 
     entry.status = "PAID";
-    entry.paidAt = new Date().toISOString();
+    entry.paidAt = paidAt;
     paid.push(entry);
   }
 
   return { paid, totalPaid: paid.reduce((s, e) => s + e.amount, 0) };
 }
 
-function recordBatchToLedger(ledger, distributions) {
+function recordBatchToLedger(ledger, distributions, options = {}) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!Array.isArray(distributions)) throw new TypeError("distributions must be an array.");
 
-  const createdAt = new Date().toISOString();
+  const createdAt = new Date(options.now ?? Date.now()).toISOString();
   const entries = [];
 
   for (const dist of distributions) {

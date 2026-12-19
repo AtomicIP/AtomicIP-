@@ -24,8 +24,9 @@ function validateOperation(operation) {
 }
 
 class BatchScheduler {
-  constructor() {
+  constructor({ now = Date.now } = {}) {
     this.operations = new Map();
+    this.now = now; // injectable clock: returns epoch ms
   }
 
   schedule(operation, executeAt, executor) {
@@ -41,7 +42,7 @@ class BatchScheduler {
       ...operation,
       executeAt: executeAt.toISOString(),
       status: SCHEDULED,
-      scheduledAt: new Date().toISOString(),
+      scheduledAt: new Date(this.now()).toISOString(),
       executor
     };
     this.operations.set(operation.batchId, record);
@@ -62,11 +63,11 @@ class BatchScheduler {
     if (record.status !== SCHEDULED)
     {throw new Error(`Batch ${batchId} cannot be cancelled in state ${record.status}.`);}
     record.status = CANCELLED;
-    record.cancelledAt = new Date().toISOString();
+    record.cancelledAt = new Date(this.now()).toISOString();
     return this.getStatus(batchId);
   }
 
-  async runDue(now = new Date()) {
+  async runDue(now = new Date(this.now())) {
     if (!(now instanceof Date) || Number.isNaN(now.getTime()))
     {throw new TypeError('now must be a valid Date.');}
 

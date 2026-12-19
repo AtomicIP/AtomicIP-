@@ -133,7 +133,7 @@ function calculatePremium(swapValue, policyType, swapMeta = {}) {
  * @returns {InsurancePolicy}
  */
 function issuePolicy(req) {
-  const { swapId, policyType, swapValue, buyerId, swapMeta = {} } = req;
+  const { swapId, policyType, swapValue, buyerId, swapMeta = {}, now = Date.now() } = req;
   if (!swapId)  throw new TypeError("swapId is required.");
   if (!buyerId) throw new TypeError("buyerId is required.");
 
@@ -148,7 +148,7 @@ function issuePolicy(req) {
     riskFactor,
     coverageAmount,
     coveredEvents: [...POLICY_COVERAGE[policyType]],
-    issuedAt:      new Date().toISOString(),
+    issuedAt:      new Date(now).toISOString(),
     status:        "ACTIVE",
   };
 }
