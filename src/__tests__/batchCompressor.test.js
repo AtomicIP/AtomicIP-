@@ -1,4 +1,5 @@
 const {
+  BatchDecodeError,
   compressBatchSwaps,
   decompressBatchSwaps,
   MAX_BATCH_SIZE,
@@ -28,6 +29,55 @@ describe("decompressBatchSwaps — validation", () => {
   });
   test("throws on corrupted bytes", () => {
     expect(() => decompressBatchSwaps(Buffer.from("garbage"))).toThrow();
+  });
+});
+
+describe("decompressBatchSwaps — BatchDecodeError typed errors (#1564)", () => {
+  test("throws BatchDecodeError with code ERR_DECOMPRESS for truncated input", () => {
+    const compressed = compressBatchSwaps([{ swapId: "x1", state: "PENDING", amount: 1 }]);
+    const truncated = compressed.slice(0, Math.floor(compressed.length / 2));
+    let err;
+    try { decompressBatchSwaps(truncated); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(BatchDecodeError);
+    expect(err.code).toBe("ERR_DECOMPRESS");
+    expect(err.cause).toBeDefined();
+  });
+
+  test("throws BatchDecodeError with code ERR_DECOMPRESS for random garbage bytes", () => {
+    const garbage = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe]);
+    let err;
+    try { decompressBatchSwaps(garbage); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(BatchDecodeError);
+    expect(err.code).toBe("ERR_DECOMPRESS");
+  });
+
+  test("throws BatchDecodeError with code ERR_PARSE for non-JSON zlib payload", () => {
+    const zlib = require("zlib");
+    const notJson = zlib.deflateSync(Buffer.from("not json at all", "utf8"));
+    let err;
+    try { decompressBatchSwaps(notJson); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(BatchDecodeError);
+    expect(err.code).toBe("ERR_PARSE");
+    expect(err.cause).toBeDefined();
+  });
+
+  test("throws BatchDecodeError with code ERR_NOT_ARRAY for non-array JSON", () => {
+    const zlib = require("zlib");
+    const objPayload = zlib.deflateSync(Buffer.from('{"key":"value"}', "utf8"));
+    let err;
+    try { decompressBatchSwaps(objPayload); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(BatchDecodeError);
+    expect(err.code).toBe("ERR_NOT_ARRAY");
+    expect(err.message).toBe("Decompressed data is not an array.");
+  });
+
+  test("BatchDecodeError is an instance of Error", () => {
+    const zlib = require("zlib");
+    const notJson = zlib.deflateSync(Buffer.from("not json", "utf8"));
+    let err;
+    try { decompressBatchSwaps(notJson); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe("BatchDecodeError");
   });
 });
 

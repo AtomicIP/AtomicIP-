@@ -7,13 +7,27 @@
  * Compression is applied to the JSON-serialised batch before transmission or
  * storage, reducing payload size for large batches.
  */
-
 const zlib = require("zlib");
-
 const MAX_BATCH_SIZE = 100;
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+/**
+ * Typed error thrown by decompressBatchSwaps for corrupt or invalid input.
+ *
+ * @property {string} code  Machine-readable error code:
+ *   - "ERR_DECOMPRESS"  – zlib inflate failed (truncated or corrupt bytes)
+ *   - "ERR_PARSE"       – inflate succeeded but the payload is not valid JSON
+ *   - "ERR_NOT_ARRAY"   – JSON parsed but the top-level value is not an array
+ */
+class BatchDecodeError extends Error {
+  constructor(message, code, cause) {
+    super(message);
+    this.name = "BatchDecodeError";
+    this.code = code;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
 
+// ── Helpers ──────────────────────────────────────────────────────────────────
 function validateSwaps(swaps) {
   if (!Array.isArray(swaps) || swaps.length === 0)
     throw new TypeError("swaps must be a non-empty array.");
@@ -25,8 +39,7 @@ function validateSwaps(swaps) {
   }
 }
 
-// ── Core ──────────────────────────────────────────────────────────────────────
-
+// ── Core ─────────────────────────────────────────────────────────────────────
 /**
  * Compress an array of swap records into a Buffer.
  *
@@ -45,16 +58,40 @@ function compressBatchSwaps(swaps) {
  *
  * @param {Buffer} compressed
  * @returns {object[]}
+ * @throws {TypeError}         if compressed is not a Buffer or Uint8Array
+ * @throws {BatchDecodeError}  if the bytes cannot be inflated, the payload is
+ *                             not valid JSON, or the parsed value is not an array
  */
 function decompressBatchSwaps(compressed) {
   if (!Buffer.isBuffer(compressed) && !(compressed instanceof Uint8Array))
     throw new TypeError("compressed must be a Buffer.");
-
   const payload = Buffer.from(compressed);
-  const json = zlib.inflateSync(payload).toString("utf8");
-  const swaps = JSON.parse(json);
+
+  let raw;
+  try {
+    raw = zlib.inflateSync(payload).toString("utf8");
+  } catch (err) {
+    throw new BatchDecodeError(
+      "Decompressed data is not valid zlib deflate output.",
+      "ERR_DECOMPRESS",
+      err,
+    );
+  }
+
+  let swaps;
+  try {
+    swaps = JSON.parse(raw);
+  } catch (err) {
+    throw new BatchDecodeError(
+      "Decompressed data is not valid JSON.",
+      "ERR_PARSE",
+      err,
+    );
+  }
+
   if (!Array.isArray(swaps))
-    throw new Error("Decompressed data is not an array.");
+    throw new BatchDecodeError("Decompressed data is not an array.", "ERR_NOT_ARRAY");
+
   return swaps;
 }
 
@@ -79,6 +116,7 @@ async function decompressBatchSwapsAsync(compressed) {
 }
 
 module.exports = {
+  BatchDecodeError,
   compressBatchSwaps,
   compressBatchSwapsAsync,
   decompressBatchSwaps,

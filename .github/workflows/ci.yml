@@ -130,6 +130,11 @@ jobs:
         run: cargo test --workspace --verbose
         env:
           REDIS_URL: redis://localhost:6379
+      - name: License and source policy (cargo-deny) (#1567)
+        # Checks dependency licenses, banned crates, and registry/git sources
+        # against deny.toml. Advisory duplicates cargo-audit but keeps all
+        # policy checks in one command.
+        run: cargo deny check
 
       - name: Load tests (api-server)
         # Exercises api-server/src/load_testing.rs (#1218). Runs in mock mode
