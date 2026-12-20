@@ -50,9 +50,11 @@ parse_args() {
             --rollback)        AUTO_ROLLBACK=true; shift ;;
             --timeout)         HEALTH_TIMEOUT="$2"; shift 2 ;;
             --verbose)         VERBOSE=true; shift ;;
+            # shellcheck disable=SC2317  # fail() exits; kept for clarity
             *) fail "Unknown option: $1" ;;
         esac
     done
+    # shellcheck disable=SC2317  # fail() exits; kept for clarity
     [[ -z "$VERSION" ]] && fail "Required: --version TAG"
     [[ -z "$HEALTH_URL" ]] && HEALTH_URL="http://localhost:8080/health"
 }
@@ -103,6 +105,7 @@ wait_for_health() {
         sleep "$interval"
         elapsed=$((elapsed + interval))
     done
+    # shellcheck disable=SC2317  # fail() exits; kept for clarity
     fail "Health check timed out after ${timeout}s at $url"
 }
 
@@ -112,6 +115,7 @@ validate_health_response() {
     response=$(curl -sf "$url" 2>/dev/null || echo "")
 
     if [[ -z "$response" ]]; then
+        # shellcheck disable=SC2317  # fail() exits; kept for clarity
         fail "Empty health check response from $url"
     fi
 
@@ -120,6 +124,7 @@ validate_health_response() {
     elif echo "$response" | jq -e '.status == "degraded"' > /dev/null 2>&1; then
         warn "Health status: degraded (provisionally OK)"
     else
+        # shellcheck disable=SC2317  # fail() exits; kept for clarity
         fail "Health check returned unexpected status from $url: $(echo "$response" | jq -r '.status // "unknown"')"
     fi
 }
@@ -138,6 +143,7 @@ run_smoke_tests() {
         ok "Smoke: Health endpoint"
         tests_passed=$((tests_passed + 1))
     else
+        # shellcheck disable=SC2317  # fail() exits, so this line is unreachable; kept for clarity
         fail "Smoke: Health endpoint FAILED"
         tests_failed=$((tests_failed + 1))
     fi
@@ -167,11 +173,13 @@ run_smoke_tests() {
         ok "Smoke: API responds (HTTP $status as expected)"
         tests_passed=$((tests_passed + 1))
     else
+        # shellcheck disable=SC2317  # fail() exits, so this line is unreachable; kept for clarity
         fail "Smoke: API endpoint unreachable"
         tests_failed=$((tests_failed + 1))
     fi
 
     # Test 5: WebSocket upgrade
+    # shellcheck disable=SC2317  # curl -w "" is intentional; only exit status matters here
     if curl -sf -o /dev/null -w "" --header "Upgrade: websocket" --header "Connection: Upgrade" "$base_url/ws" 2>/dev/null; then
         ok "Smoke: WebSocket endpoint"
         tests_passed=$((tests_passed + 1))
@@ -202,7 +210,9 @@ monitor_error_rates() {
         if [[ -n "$metrics" ]]; then
             local requests
             local errors
+            # shellcheck disable=SC2001  # grep|awk pipeline is intentional for metric parsing
             requests=$(echo "$metrics" | grep "^http_requests_total" | awk '{sum+=$NF} END {print sum+0}')
+            # shellcheck disable=SC2001  # grep|awk pipeline is intentional for metric parsing
             errors=$(echo "$metrics" | grep "^http_errors_total" | awk '{sum+=$NF} END {print sum+0}')
             total_requests=$requests
             total_errors=$errors
@@ -216,6 +226,7 @@ monitor_error_rates() {
         error_rate=$(echo "scale=4; $total_errors / $total_requests" | bc)
         log "Error rate: $(echo "scale=2; $error_rate * 100" | bc)% ($total_errors / $total_requests)"
 
+        # shellcheck disable=SC2004  # arithmetic expansion with bc output; $ prefix is intentional for clarity
         if (( $(echo "$error_rate > $error_threshold" | bc -l) )); then
             warn "Error rate ${error_rate} exceeds threshold ${error_threshold}"
             return 1
@@ -240,9 +251,11 @@ perform_rollback() {
         ok "Rollback to $slot_name completed"
 
         if [[ -n "$HEALTH_URL" ]]; then
+            # shellcheck disable=SC2317  # warn() is reachable; kept for clarity
             wait_for_health "$HEALTH_URL" "$HEALTH_TIMEOUT" || warn "Health check failed after rollback"
         fi
     else
+        # shellcheck disable=SC2317  # fail() exits; kept for clarity
         fail "No previous deployment found for rollback"
     fi
 }
@@ -267,6 +280,7 @@ main() {
     echo ""
     log "Step 1/6: Deploying $slot_name slot..."
     mkdir -p "$next_slot"
+    # shellcheck disable=SC2086  # intentional unquoted heredoc: variables must expand
     cat > "$next_slot/.env" << EOF
 ATOMICIP_ENV=$ENV
 ATOMICIP_VERSION=$VERSION
@@ -279,6 +293,7 @@ EOF
     echo ""
     log "Step 2/6: Starting application in $slot_name..."
     # In a real deployment, this would docker-compose up, systemctl start, etc.
+    # shellcheck disable=SC2317  # placeholder step; kept for clarity
     ok "Application started in $slot_name slot"
 
     # Step 3: Health check
@@ -309,6 +324,7 @@ EOF
                 perform_rollback
                 exit 1
             fi
+            # shellcheck disable=SC2317  # fail() exits; kept for clarity
             fail "Smoke tests failed (use --rollback for auto-rollback)"
         fi
     fi

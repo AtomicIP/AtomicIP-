@@ -10,8 +10,9 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ### Prerequisites
 
-- Rust 1.70+
-- Node.js 16+ and npm
+- Rust — the exact version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (currently stable, with the `wasm32` target). If you use `rustup`, running any `cargo` command in the repo automatically installs and selects the pinned toolchain.
+- Node.js — the exact version is pinned in [`.nvmrc`](.nvmrc). Run `nvm use` in the repository root to switch to it. `package.json` declares the minimum supported version in its `engines` field.
+- npm (bundled with Node.js)
 - Soroban CLI
 - Stellar CLI
 - Redis (for local testing)
@@ -46,6 +47,29 @@ cargo fmt --check
 npm run lint
 cargo clippy --workspace
 ```
+
+## Toolchain and Node Version Pins
+
+To keep local builds, CI, and the release matrix on the same compiler and runtime, the repository pins both toolchains in files at the root:
+
+- **Rust:** `rust-toolchain.toml` (channel + `wasm32` target)
+- **Node.js:** `.nvmrc` (used by CI) and the `engines` field in `package.json` (minimum supported version)
+
+### Updating the Rust Pin
+
+1. Edit `rust-toolchain.toml` and change the `channel` value to the new stable version.
+2. If the new compiler requires dependency updates, run `cargo update` and commit the resulting `Cargo.lock` changes.
+3. Run the full Rust checks locally: `cargo build --workspace`, `./scripts/test.sh`, `cargo fmt --check`, and `cargo clippy --workspace`.
+4. Open a PR — CI reads the version from `rust-toolchain.toml`, so no workflow edits are needed. Verify the Rust build/test jobs pass.
+
+### Updating the Node Version
+
+1. Edit `.nvmrc` to the new version (CI reads this file).
+2. Update the `engines.node` field in `package.json` at the same time so the declared minimum stays in sync.
+3. Run `nvm use` and reinstall dependencies if needed, then run `npm test`, `npm run lint`, and `npm run format:check`.
+4. Open a PR and verify the JavaScript CI jobs pass.
+
+Keep both pins in sync with CI: never change a workflow to hardcode a version that differs from these files.
 
 ## Merge Conflict FIXME Policy
 

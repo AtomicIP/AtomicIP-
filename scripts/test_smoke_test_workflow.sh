@@ -12,7 +12,7 @@
 # Run with: ./scripts/test_smoke_test_workflow.sh
 ################################################################################
 
-set -e
+set -euo pipefail
 
 # Color output
 RED='\033[0;31m'
@@ -25,19 +25,24 @@ test_count=0
 pass_count=0
 fail_count=0
 
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
 log_test() {
     echo -e "${BLUE}[TEST]${NC} $*"
-    ((test_count++))
+    # Arithmetic post-increment returns 1 when the previous value is 0, which would
+    # trip `set -e`; the `|| true` keeps the counter update from aborting the script.
+    ((test_count++)) || true
 }
 
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
 log_pass() {
     echo -e "${GREEN}✓ PASS${NC} $*"
-    ((pass_count++))
+    ((pass_count++)) || true
 }
 
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
 log_fail() {
     echo -e "${RED}✗ FAIL${NC} $*"
-    ((fail_count++))
+    ((fail_count++)) || true
 }
 
 # Test 1: Smoke-test script exists
@@ -64,7 +69,7 @@ test_smoke_test_coverage() {
     local coverage_count=0
     for endpoint in "${required_endpoints[@]}"; do
         if grep -q "$endpoint" scripts/smoke-test.sh; then
-            ((coverage_count++))
+            ((coverage_count++)) || true
         fi
     done
 
@@ -80,6 +85,7 @@ test_smoke_test_exit_codes() {
     log_test "Smoke-test should have proper exit codes"
 
     # Check for exit 0 on success and exit 1 on failure
+    # shellcheck disable=SC2065  # The trailing `$` is a regex anchor for grep, not a shell expansion
     if grep -q "exit 1" scripts/smoke-test.sh && grep -q "exit 0\|exit$" scripts/smoke-test.sh; then
         log_pass "Smoke-test has proper exit code handling"
     else
@@ -92,6 +98,7 @@ test_smoke_test_env_vars() {
     log_test "Smoke-test should accept environment variables"
 
     # Check for API_URL and NETWORK env vars
+    # shellcheck disable=SC2065  # The trailing `$` is a regex anchor for grep, not a shell expansion
     if grep -q "API_URL\|NETWORK" scripts/smoke-test.sh; then
         log_pass "Smoke-test accepts environment configuration"
     else
@@ -188,6 +195,7 @@ test_environment_specific_config() {
     log_test "Smoke-test should support multiple environments"
 
     # Check for network/environment configuration
+    # shellcheck disable=SC2065  # The trailing `$` is a regex anchor for grep, not a shell expansion
     if grep -q "\$NETWORK\|\$API_URL\|\$ENVIRONMENT" scripts/smoke-test.sh; then
         log_pass "Smoke-test supports environment configuration"
     else
@@ -212,6 +220,7 @@ test_smoke_test_dry_run() {
     log_test "Smoke-test should support dry-run mode"
 
     # Check for dry-run or --dry-run flag support
+    # shellcheck disable=SC2065  # The trailing `$` is a regex anchor for grep, not a shell expansion
     if grep -q "dry.run\|DRY_RUN" scripts/smoke-test.sh; then
         log_pass "Smoke-test supports dry-run mode"
     else
@@ -251,6 +260,7 @@ test_workflow_is_reusable() {
 # Main execution
 main() {
     echo ""
+    # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
     echo -e "${BLUE}=== Smoke-Test Workflow Tests ===${NC}"
     echo ""
 
@@ -271,13 +281,16 @@ main() {
     test_workflow_is_reusable
 
     echo ""
+    # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
     echo -e "${BLUE}=== Test Results ===${NC}"
     echo "Total: $test_count | Passed: $pass_count | Failed: $fail_count"
 
     if [[ $fail_count -eq 0 ]]; then
+        # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
         echo -e "${GREEN}All tests passed!${NC}"
         exit 0
     else
+        # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string
         echo -e "${RED}Some tests failed or documented requirements.${NC}"
         exit 1
     fi

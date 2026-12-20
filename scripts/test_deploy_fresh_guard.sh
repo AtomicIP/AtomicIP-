@@ -10,7 +10,7 @@
 # Run with: ./scripts/test_deploy_fresh_guard.sh
 ################################################################################
 
-set -u
+set -euo pipefail
 
 DEPLOY_SCRIPT="$(cd "$(dirname "$0")" && pwd)/deploy.sh"
 WORK_DIR="$(mktemp -d)"
@@ -19,12 +19,21 @@ failures=0
 
 # run_deploy <args...>: sets OUTPUT and STATUS
 run_deploy() {
-    OUTPUT="$(cd "$WORK_DIR" && bash "$DEPLOY_SCRIPT" "$@" 2>&1)"
-    STATUS=$?
+    # The deploy script is expected to exit non-zero in several cases, so the
+    # assignment's exit status is captured instead of aborting under `set -e`.
+    # shellcheck disable=SC2310
+    if OUTPUT="$(cd "$WORK_DIR" && bash "$DEPLOY_SCRIPT" "$@" 2>&1)"; then
+        STATUS=0
+    else
+        STATUS=$?
+    fi
 }
 
 check() {
     local name="$1"; shift
+    # Test functions return non-zero on failure by design; the status is
+    # consumed by the `if` rather than aborting the script under `set -e`.
+    # shellcheck disable=SC2310
     if "$@"; then
         echo "PASS  $name"
     else

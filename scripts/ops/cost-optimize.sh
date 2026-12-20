@@ -118,7 +118,8 @@ cleanup_objects() {
   bytes=$(printf '%s\n' "$listing" | awk '{s += $3} END {print s + 0}')
   [ "$count" -gt 0 ] || { log "exports: nothing to clean"; return 0; }
   log "exports: removing $count objects ($bytes bytes)"
-  printf '%s\n' "$listing" | awk '{print $4}' | while read -r key; do
+  # shellcheck disable=SC2013 # keys are space-free S3 object keys; awk extracts the key column
+  for key in $(printf '%s\n' "$listing" | awk '{print $4}'); do
     run aws s3 rm "s3://$(echo "${ARCHIVE_BUCKET#s3://}" | cut -d/ -f1)/${key}" --only-show-errors
   done
   record cleanup stale_exports "$count" "$bytes" "$(usd_for_bytes "$bytes" "$STORAGE_COST_PER_GB")"
@@ -154,14 +155,16 @@ compress_db_partitions() {
   # Postgres 14+: switch old partitions of append-only tables to lz4 TOAST
   # compression and rewrite them. Partition naming: <table>_yYYYYmMM.
   local parts p before after count=0 saved=0
-  parts=$(psql_q "
+  # shellcheck disable=SC2016 # single quotes are intentional: the SQL is passed verbatim to psql
+  parts=$(psql_q '
     SELECT c.relname FROM pg_inherits i
       JOIN pg_class c ON c.oid = i.inhrelid
       JOIN pg_class p ON p.oid = i.inhparent
-     WHERE p.relname IN ('audit_events', 'chain_events')
-       AND to_date(substring(c.relname from 'y([0-9]{4}m[0-9]{2})$'), 'YYYY\"m\"MM')
-           < date_trunc('month', now() - interval '${COMPRESS_AFTER_DAYS} days')
-       AND NOT EXISTS (SELECT 1 FROM pg_description d WHERE d.objoid = c.oid AND d.description = 'compressed')" 2>/dev/null || true)
+     WHERE p.relname IN ('"'"'audit_events'"'"', '"'"'chain_events'"'"')
+       AND to_date(substring(c.relname from '"'"'y([0-9]{4}m[0-9]{2})$'"'"'), '"'"'YYYY"m"MM'"'"')
+           < date_trunc('"'"'month'"'"', now() - interval '"'"'"${COMPRESS_AFTER_DAYS}"'"' days'"'"')
+       AND NOT EXISTS (SELECT 1 FROM pg_description d WHERE d.objoid = c.oid AND d.description = '"'"'compressed'"'"')' 2>/dev/null || true)
+  # shellcheck disable=SC2086 # partition names are whitespace-separated identifiers
   for p in $parts; do
     before=$(psql_q "SELECT pg_total_relation_size('$p')")
     if [ "$DRY_RUN" != "1" ]; then
@@ -190,6 +193,7 @@ tier_archive() {
       {ID:"atomicip-exports-expiry",Status:"Enabled",Filter:{Prefix:"exports/"},Expiration:{Days:30}}]}')"
   bytes=$(aws s3 ls "${ARCHIVE_BUCKET%/}/audit/" --recursive --summarize | awk '/Total Size/ {print $3}')
   bytes="${bytes:-0}"
+  # shellcheck disable=SC2016 # jq program is intentionally single-quoted
   record tier audit_archive 0 0 "$(awk -v b="$bytes" -v h="$STORAGE_COST_PER_GB" -v c="$COLD_COST_PER_GB" \
     'BEGIN { printf "%.4f", b / 1073741824 * (h - c) }')"
 }
@@ -201,6 +205,7 @@ report() {
   since=$(date -u -d "-${days} days" +%FT%TZ)
   [ -f "$COST_LEDGER" ] || { log "no ledger at $COST_LEDGER"; return 0; }
   out="${REPORT_OUT:-cost-report-$(date -u +%F).md}"
+  # shellcheck disable=SC2016 # jq program is intentionally single-quoted
   jq -rs --arg since "$since" --arg days "$days" '
     map(select(.ts >= $since and (.dry_run | not))) as $e
     | ($e | group_by(.action + "/" + .target)

@@ -10,7 +10,7 @@
 # Run with: ./scripts/test_ip_registry_init.sh
 ################################################################################
 
-set -u
+set -euo pipefail
 
 SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEPLOY_SCRIPT="$SCRIPTS_DIR/deploy.sh"
@@ -23,6 +23,8 @@ failures=0
 make_stub() {
     local mode="$1"
     mkdir -p "$WORK_DIR/bin"
+    # The heredoc is intentionally unquoted so $mode is expanded into the stub.
+    # shellcheck disable=SC2087 # variable expansion into the stub is intended
     cat > "$WORK_DIR/bin/stellar" << STUB
 #!/usr/bin/env bash
 if [[ "\$1" == "keys" && "\$2" == "address" ]]; then
@@ -45,9 +47,13 @@ STUB
 }
 
 run_verify() {
+    # Capture the exit status explicitly; `set -e` must not abort the test run.
+    set +e
     OUTPUT="$(PATH="$WORK_DIR/bin:$PATH" bash "$VERIFY_SCRIPT" CABC testnet 2>&1)"
     STATUS=$?
+    set -e
 }
+=======
 
 check() {
     local name="$1"; shift
@@ -78,10 +84,13 @@ test_verify_fails_on_unrelated_error() {
 }
 
 test_verify_requires_arguments() {
+    set +e
     OUTPUT="$(bash "$VERIFY_SCRIPT" 2>&1)"
     STATUS=$?
+    set -e
     [[ $STATUS -ne 0 ]] && grep -q "usage:" <<< "$OUTPUT"
 }
+=======
 
 test_verify_simulates_only() {
     make_stub initialized
@@ -91,10 +100,12 @@ test_verify_simulates_only() {
 
 test_ip_registry_initialized_before_swap() {
     local registry_line swap_line
-    registry_line=$(grep -n 'initialize_ip_registry$' "$DEPLOY_SCRIPT" | head -1 | cut -d: -f1)
-    swap_line=$(grep -n 'Initializing Atomic Swap with IP Registry address' "$DEPLOY_SCRIPT" | head -1 | cut -d: -f1)
+    # grep exits 1 when there is no match; that is a test failure, not an abort.
+    registry_line=$(grep -n 'initialize_ip_registry$' "$DEPLOY_SCRIPT" | head -1 | cut -d: -f1 || true)
+    swap_line=$(grep -n 'Initializing Atomic Swap with IP Registry address' "$DEPLOY_SCRIPT" | head -1 | cut -d: -f1 || true)
     [[ -n "$registry_line" && -n "$swap_line" && "$registry_line" -lt "$swap_line" ]]
 }
+=======
 
 test_ip_registry_init_passes_admin_argument() {
     grep -q -- '--admin "\$admin_address"' "$DEPLOY_SCRIPT"
