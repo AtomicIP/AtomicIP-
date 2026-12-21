@@ -781,10 +781,22 @@ swap as the policy:
 | `ESCALATE`  | Not yet determined                  | No — re-evaluate once escalation reaches a final ruling. |
 
 The claim is filed against `COVERAGE_EVENTS.NON_DELIVERY` by default (the
-event every policy tier covers), with the arbitration ruling itself supplied
-as the claim's evidence — a buyer who already went through on-chain/
-committee arbitration should not have to separately re-litigate the same
-facts to satisfy `fileClaim`'s evidence requirement.
+event every policy tier covers). The arbitration ruling stands in as the
+claim's evidence, but only through a verifiable reference: the resolution
+must carry `rulingRef: { eventId, swapId }`, where `eventId` is non-empty
+(for example, the on-chain event ID of the ruling) and `swapId` matches the
+policy's swap. A missing or mismatched reference does not trigger a payout.
+
+Payouts are subject to two further limits:
+
+- **Manual review.** A shortfall above `MANUAL_REVIEW_THRESHOLD` (50,000 by
+  default; override with `options.manualReviewThreshold`) produces a claim
+  with status `MANUAL_REVIEW` and payout `0`. It does not consume coverage.
+- **Aggregate coverage.** Approved claims are recorded on the policy. Each
+  approval is capped at the remaining coverage (`coverageUsed` tracks the
+  capped amounts, `paidTotal` the payouts, `claims` the approved claims).
+  Once `coverageUsed` reaches `coverageAmount` the policy becomes `EXHAUSTED`,
+  so repeated disputes on one swap cannot pay out more than its coverage.
 
 ### Usage
 

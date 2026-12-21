@@ -2,9 +2,10 @@
 # smoke-test.sh
 # Quick smoke tests for critical functionality
 
-set -e
+set -euo pipefail
 
 API_URL="${API_URL:-https://api.atomicip.io}"
+# shellcheck disable=SC2034  # NETWORK is kept for callers/parity with other scripts; not used in smoke tests
 NETWORK="${NETWORK:-testnet}"
 
 echo "=== Running Smoke Tests ==="

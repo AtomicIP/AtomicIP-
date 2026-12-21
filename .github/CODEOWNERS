@@ -1,0 +1,18 @@
+# CODEOWNERS
+# Each line maps a path pattern to one or more GitHub teams or users.
+# The last matching rule wins. See docs/codeowners.md for the ownership model.
+
+# Default owner for everything not matched below
+* @AtomicIP/core
+
+# Smart contracts
+/contracts/ @AtomicIP/contracts
+
+# API server
+/api-server/ @AtomicIP/backend
+
+# Deployment manifests
+/deploy/ @AtomicIP/devops
+
+# CI/CD and GitHub configuration
+/.github/workflows/ @AtomicIP/devops @AtomicIP/core

@@ -256,7 +256,7 @@ pub fn matching_totp_step(
 }
 
 fn generate_totp_code(key: &[u8], step: u64) -> Result<String, String> {
-    let mut mac = Hmac::<Sha1>::new_from_slice(key).map_err(|err| err.to_string())?;
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).map_err(|err| err.to_string())?;
     mac.update(&step.to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[19] & 0x0f) as usize;

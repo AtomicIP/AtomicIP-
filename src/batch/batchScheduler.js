@@ -11,6 +11,22 @@ const COMPLETED = 'COMPLETED';
 const FAILED = 'FAILED';
 const CANCELLED = 'CANCELLED';
 const MAX_BATCH_SIZE = 100;
+const DEFAULT_EXECUTOR_TIMEOUT_MS = 30_000;
+
+/**
+ * Race a promise against a timer. The timer is cleared once the promise
+ * settles, so a fast executor leaves nothing pending.
+ */
+function withTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Executor timed out after ${timeoutMs}ms.`)),
+      timeoutMs
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 function validateOperation(operation) {
   if (!operation || typeof operation !== 'object')
@@ -24,8 +40,20 @@ function validateOperation(operation) {
 }
 
 class BatchScheduler {
-  constructor() {
+  /**
+   * @param {{ executorTimeoutMs?: number, now?: () => number }} [options]
+   *        executorTimeoutMs: maximum time a single executor may run before its batch is marked
+   *        FAILED and the loop moves on. Defaults to 30 seconds.
+   *        now: injectable clock returning epoch ms.
+   */
+  constructor({ executorTimeoutMs = DEFAULT_EXECUTOR_TIMEOUT_MS, now = Date.now } = {}) {
+    if (!Number.isFinite(executorTimeoutMs) || executorTimeoutMs <= 0)
+    {throw new RangeError('executorTimeoutMs must be a positive finite number.');}
+
     this.operations = new Map();
+    this.runQueue = Promise.resolve();
+    this.executorTimeoutMs = executorTimeoutMs;
+    this.now = now; // injectable clock: returns epoch ms
   }
 
   schedule(operation, executeAt, executor) {
@@ -41,7 +69,7 @@ class BatchScheduler {
       ...operation,
       executeAt: executeAt.toISOString(),
       status: SCHEDULED,
-      scheduledAt: new Date().toISOString(),
+      scheduledAt: new Date(this.now()).toISOString(),
       executor
     };
     this.operations.set(operation.batchId, record);
@@ -62,11 +90,25 @@ class BatchScheduler {
     if (record.status !== SCHEDULED)
     {throw new Error(`Batch ${batchId} cannot be cancelled in state ${record.status}.`);}
     record.status = CANCELLED;
-    record.cancelledAt = new Date().toISOString();
+    record.cancelledAt = new Date(this.now()).toISOString();
     return this.getStatus(batchId);
   }
 
-  async runDue(now = new Date()) {
+  /**
+   * Run every SCHEDULED operation that is due at `now`.
+   *
+   * Overlapping calls are serialised: a second call waits for the first to
+   * finish, so it only ever sees operations the first call has not claimed.
+   * Each due record is marked RUNNING synchronously, before any executor is
+   * awaited, so no record can be selected twice.
+   */
+  runDue(now = new Date(this.now())) {
+    const run = this.runQueue.then(() => this._runDueExclusive(now));
+    this.runQueue = run.catch(() => {});
+    return run;
+  }
+
+  async _runDueExclusive(now) {
     if (!(now instanceof Date) || Number.isNaN(now.getTime()))
     {throw new TypeError('now must be a valid Date.');}
 
@@ -74,12 +116,18 @@ class BatchScheduler {
       .filter((record) => record.status === SCHEDULED && new Date(record.executeAt) <= now)
       .sort((a, b) => a.executeAt.localeCompare(b.executeAt));
 
-    const results = [];
     for (const record of due) {
       record.status = RUNNING;
       record.startedAt = now.toISOString();
+    }
+
+    const results = [];
+    for (const record of due) {
       try {
-        record.result = await record.executor(record.operations);
+        record.result = await withTimeout(
+          record.executor(record.operations),
+          this.executorTimeoutMs
+        );
         record.status = COMPLETED;
       } catch (error) {
         record.status = FAILED;

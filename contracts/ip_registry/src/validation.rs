@@ -3,8 +3,41 @@
 //! This module provides reusable validation functions to reduce code duplication
 //! and ensure consistent error handling across the contract.
 
-use crate::{ContractError, DataKey, IpRecord, OwnershipShare};
+use crate::{ContractError, DataKey, IpRecord, LicenseEntry, OwnershipShare};
 use soroban_sdk::{symbol_short, Address, BytesN, Env, Error, Vec};
+
+/// #1512: Records `ip_id` in the reverse license index of `licensee`.
+/// Idempotent: an IP already listed for the licensee is not duplicated.
+pub fn add_licensee_index(env: &Env, licensee: &Address, ip_id: u64) {
+    let key = DataKey::LicenseeIps(licensee.clone());
+    let storage = env.storage().persistent();
+    let mut ids: Vec<u64> = storage.get(&key).unwrap_or(Vec::new(env));
+    if ids.iter().any(|id| id == ip_id) {
+        return;
+    }
+    ids.push_back(ip_id);
+    storage.set(&key, &ids);
+    storage.extend_ttl(&key, crate::LEDGER_BUMP, crate::LEDGER_BUMP);
+}
+
+/// #1512: Removes `ip_id` from the reverse license index of `licensee`, and
+/// drops the index entry entirely once the licensee holds no licenses.
+pub fn remove_licensee_index(env: &Env, licensee: &Address, ip_id: u64) {
+    let key = DataKey::LicenseeIps(licensee.clone());
+    let storage = env.storage().persistent();
+    let Some(mut ids) = storage.get::<_, Vec<u64>>(&key) else {
+        return;
+    };
+    if let Some(pos) = ids.iter().position(|id| id == ip_id) {
+        ids.remove(pos as u32);
+    }
+    if ids.is_empty() {
+        storage.remove(&key);
+    } else {
+        storage.set(&key, &ids);
+        storage.extend_ttl(&key, crate::LEDGER_BUMP, crate::LEDGER_BUMP);
+    }
+}
 
 /// Clears per-IP state that grants authority to the outgoing owner (#1146).
 ///
@@ -33,7 +66,15 @@ use soroban_sdk::{symbol_short, Address, BytesN, Env, Error, Vec};
 pub fn clear_owner_scoped_state(env: &Env, ip_id: u64) {
     let storage = env.storage().persistent();
     storage.remove(&DataKey::IpAccessGrants(ip_id));
-    storage.remove(&DataKey::IpLicenses(ip_id));
+
+    // #1512: keep the licensee reverse index in step with the cleared licenses.
+    let licenses_key = DataKey::IpLicenses(ip_id);
+    if let Some(licenses) = storage.get::<_, Vec<LicenseEntry>>(&licenses_key) {
+        for entry in licenses.iter() {
+            remove_licensee_index(env, &entry.licensee, ip_id);
+        }
+    }
+    storage.remove(&licenses_key);
     storage.remove(&DataKey::OwnershipShares(ip_id));
     storage.remove(&DataKey::ThresholdConfig(ip_id));
     storage.remove(&DataKey::ThresholdSignatures(ip_id));

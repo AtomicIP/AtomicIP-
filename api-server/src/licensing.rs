@@ -486,6 +486,7 @@ mod tests {
             commitment_hash: "hash-7".to_string(),
             timestamp: 0,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         });
     }
 
@@ -612,6 +613,7 @@ mod tests {
             royalty_bps: 1,
             start: Some(100),
             expiry: 200,
+            exclusive: false,
         };
         let license = create(req, 0).unwrap();
         // 9_999 payments of 1 stroop each — remainder accumulates, royalty_due stays 0 each time.

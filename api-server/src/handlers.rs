@@ -64,7 +64,13 @@ static SOROBAN_CLIENT: Lazy<Arc<dyn SorobanRpcClient>> = Lazy::new(|| {
         std::process::exit(1);
     }
 
-    Arc::new(LiveSorobanRpcClient::from_env()) as Arc<dyn SorobanRpcClient>
+    match LiveSorobanRpcClient::from_env() {
+        Ok(client) => Arc::new(client) as Arc<dyn SorobanRpcClient>,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }
+    }
 });
 
 // #523/#800: Per-handler idempotency store for batch swap operations. Uses a
@@ -1151,6 +1157,7 @@ mod commitment_index_tests {
             commitment_hash: format!("hash-{}", ip_id),
             timestamp: ip_id,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         }
     }
 
@@ -1527,6 +1534,7 @@ pub async fn batch_initiate_swap(Json(body): Json<BatchInitiateSwapRequest>) -> 
             expiry,
         };
         cache::set_with_ttl(&cache::swap_key(swap_id), &record, SWAP_EXPIRY_SECONDS);
+        webhook::record_swap_parties(swap_id, &body.seller, &body.buyer);
         crate::analytics::record_swap_initiated();
         crate::marketplace_analytics::record_initiated(
             swap_id,
@@ -1551,6 +1559,14 @@ pub async fn batch_initiate_swap(Json(body): Json<BatchInitiateSwapRequest>) -> 
     Ok(Json(response))
 }
 
+/// Record the parties of a swap this server has only read (e.g. from the RPC
+/// layer). Must run before the cached record is invalidated.
+fn remember_swap_parties(swap_id: u64) {
+    if let Some(swap) = cache::get::<SwapRecord>(&cache::swap_key(swap_id)) {
+        webhook::record_swap_parties(swap_id, &swap.seller, &swap.buyer);
+    }
+}
+
 /// Buyer accepts a pending swap.
 #[utoipa::path(
     post,
@@ -1571,6 +1587,7 @@ pub async fn accept_swap(Path(swap_id): Path<u64>, Json(body): Json<AcceptSwapRe
     // concurrent read cannot repopulate the cache with pre-write state. A
     // state transition also changes seller/buyer list membership, so the
     // swap record and both list prefixes are invalidated.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Pending".to_string()), "Accepted".to_string());
     crate::analytics::record_swap_status("Accepted");
@@ -1603,6 +1620,7 @@ pub async fn reveal_key(Path(swap_id): Path<u64>, Json(body): Json<RevealKeyRequ
     // completed swap changes seller/buyer list membership and both parties'
     // reputation, so the record, both list prefixes, and the reputation
     // cache are all invalidated.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     cache::invalidate_prefix("reputation:");
     webhook::trigger_swap_status_changed(swap_id, Some("Accepted".to_string()), "Completed".to_string());
@@ -1634,6 +1652,7 @@ pub async fn cancel_swap(Path(swap_id): Path<u64>, Json(body): Json<CancelSwapRe
     // TODO: Call Soroban RPC to invoke atomic_swap.cancel_swap
     // #316: Invalidate AFTER the write commits (see `transfer_ip`) — the
     // swap record and both seller/buyer list prefixes.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Pending".to_string()), "Cancelled".to_string());
     crate::analytics::record_swap_status("Cancelled");
@@ -1664,6 +1683,7 @@ pub async fn cancel_expired_swap(Path(swap_id): Path<u64>, Json(body): Json<Canc
     // TODO: Call Soroban RPC to invoke atomic_swap.cancel_expired_swap
     // #316: Invalidate AFTER the write commits (see `transfer_ip`) — the
     // swap record and both seller/buyer list prefixes.
+    remember_swap_parties(swap_id);
     cache::invalidate_swap(swap_id);
     webhook::trigger_swap_status_changed(swap_id, Some("Accepted".to_string()), "Cancelled".to_string());
     crate::analytics::record_swap_status("Cancelled");
@@ -2141,8 +2161,14 @@ pub async fn delete_ip_saved_search(
     crate::auth::AuthExtension(claims): crate::auth::AuthExtension,
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
-    if crate::ip_search::delete_saved_search(&claims.sub, id) {
-        return StatusCode::NO_CONTENT.into_response();
+    match crate::ip_search::delete_saved_search(&claims.sub, id) {
+        Ok(true) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            // #1417: the deletion was rolled back. Keep the storage detail out of the response.
+            tracing::error!(error = %error, "ip search: failed to persist saved search deletion");
+            return ip_search_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist saved search deletion");
+        }
     }
     match crate::ip_search::saved_search_owner(id) {
         Some(_) => ip_search_error(StatusCode::FORBIDDEN, "saved search belongs to another owner"),
@@ -2219,7 +2245,8 @@ pub fn register_webhook_for_tests(
         other => return Err(WebhookError::InvalidScheme(other.to_string())),
     }
     check_literal_host_blocked(&parsed)?;
-    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string());
+    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string())
+        .map_err(|e| WebhookError::Storage(e.to_string()))?;
     Ok(registered_from_config(&config, true))
 }
 
@@ -2251,7 +2278,8 @@ where
             }
         }
     }
-    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string());
+    let config = webhook::register(url.to_string(), vec!["*".to_string()], owner.to_string())
+        .map_err(|e| WebhookError::Storage(e.to_string()))?;
     Ok(registered_from_config(&config, true))
 }
 
@@ -2308,6 +2336,7 @@ where
 /// List the caller's registered webhooks (test helper mirroring the handler).
 pub fn list_webhooks_for_tests(owner: &str) -> Vec<RegisteredWebhook> {
     webhook::list_all()
+        .unwrap_or_default()
         .into_iter()
         .filter(|config| config.owner == owner)
         .map(|config| registered_from_config(&config, false))
@@ -2317,6 +2346,19 @@ pub fn list_webhooks_for_tests(owner: &str) -> Vec<RegisteredWebhook> {
 /// Clear the webhook registry (test helper).
 pub fn webhooks_clear_for_tests() {
     webhook::clear_all();
+}
+
+/// Log a storage failure and answer without exposing its details.
+fn webhook_store_unavailable(
+    error: crate::storage::StoreError,
+) -> (StatusCode, Json<ErrorResponse>) {
+    tracing::error!(%error, "webhook storage unavailable");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: "webhook storage is temporarily unavailable".to_string(),
+        }),
+    )
 }
 
 /// Register a webhook URL to receive signed swap event notifications.
@@ -2371,7 +2413,8 @@ pub async fn register_webhook(
         ));
     }
 
-    let config = webhook::register(url.to_string(), body.events, auth.address);
+    let config = webhook::register(url.to_string(), body.events, auth.address)
+        .map_err(webhook_store_unavailable)?;
 
     Ok(Json(WebhookResponse {
         id: config.id.to_string(),
@@ -2407,9 +2450,10 @@ pub fn redact_webhook_url(raw: &str) -> String {
 )]
 pub async fn list_webhooks(
     crate::auth::AuthExtension(auth): crate::auth::AuthExtension,
-) -> impl IntoResponse {
+) -> Result<Json<Vec<WebhookResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let owner = auth.address;
     let webhooks = webhook::list_all()
+        .map_err(webhook_store_unavailable)?
         .into_iter()
         .filter(|config| config.owner == owner)
         .map(|config| WebhookResponse {
@@ -2421,7 +2465,7 @@ pub async fn list_webhooks(
             secret: String::new(),
         })
         .collect::<Vec<_>>();
-    Json(webhooks)
+    Ok(Json(webhooks))
 }
 
 /// Unregister a webhook by ID.
@@ -2449,7 +2493,7 @@ pub async fn unregister_webhook(
         }),
     ))?;
 
-    if webhook::unregister_owned(uuid, &auth.address) {
+    if webhook::unregister(uuid).map_err(webhook_store_unavailable)? {
         Ok(StatusCode::OK)
     } else {
         Err((
@@ -2963,3 +3007,15 @@ pub async fn extend_session(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "handlers/issue_1531_reveal_auth.rs"]
+mod issue_1531_reveal_auth;
+
+#[cfg(test)]
+#[path = "handlers/issue_1532_export_authorization.rs"]
+mod issue_1532_export_authorization;
+
+#[cfg(test)]
+#[path = "handlers/issue_1533_similar_privacy.rs"]
+mod issue_1533_similar_privacy;

@@ -1,4 +1,4 @@
-# Contributing to Atomic Patent
+﻿# Contributing to Atomic Patent
 
 Thank you for your interest in contributing to Atomic Patent! This document outlines our contribution guidelines and development workflow.
 
@@ -10,8 +10,9 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ### Prerequisites
 
-- Rust 1.70+
-- Node.js 16+ and npm
+- Rust — the exact version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (currently stable, with the `wasm32` target). If you use `rustup`, running any `cargo` command in the repo automatically installs and selects the pinned toolchain.
+- Node.js — the exact version is pinned in [`.nvmrc`](.nvmrc). Run `nvm use` in the repository root to switch to it. `package.json` declares the minimum supported version in its `engines` field.
+- npm (bundled with Node.js)
 - Soroban CLI
 - Stellar CLI
 - Redis (for local testing)
@@ -47,6 +48,29 @@ npm run lint
 cargo clippy --workspace
 ```
 
+## Toolchain and Node Version Pins
+
+To keep local builds, CI, and the release matrix on the same compiler and runtime, the repository pins both toolchains in files at the root:
+
+- **Rust:** `rust-toolchain.toml` (channel + `wasm32` target)
+- **Node.js:** `.nvmrc` (used by CI) and the `engines` field in `package.json` (minimum supported version)
+
+### Updating the Rust Pin
+
+1. Edit `rust-toolchain.toml` and change the `channel` value to the new stable version.
+2. If the new compiler requires dependency updates, run `cargo update` and commit the resulting `Cargo.lock` changes.
+3. Run the full Rust checks locally: `cargo build --workspace`, `./scripts/test.sh`, `cargo fmt --check`, and `cargo clippy --workspace`.
+4. Open a PR — CI reads the version from `rust-toolchain.toml`, so no workflow edits are needed. Verify the Rust build/test jobs pass.
+
+### Updating the Node Version
+
+1. Edit `.nvmrc` to the new version (CI reads this file).
+2. Update the `engines.node` field in `package.json` at the same time so the declared minimum stays in sync.
+3. Run `nvm use` and reinstall dependencies if needed, then run `npm test`, `npm run lint`, and `npm run format:check`.
+4. Open a PR and verify the JavaScript CI jobs pass.
+
+Keep both pins in sync with CI: never change a workflow to hardcode a version that differs from these files.
+
 ## Merge Conflict FIXME Policy
 
 **Critical:** PRs must not be merged with commented-out tests or disabled modules due to unresolved merge conflicts, even under deadline pressure.
@@ -75,8 +99,8 @@ Our CI pipeline includes automated checks:
 - Format and lint checks enforced
 
 **Blocked modules** (tracked separately, allowed to remain commented):
-- `contracts/ip_registry/src/benchmarks.rs` — Issue #817
-- `contracts/ip_registry/src/invariant_tests.rs` — Tracked in separate issue
+- `contracts/ip_registry/src/benchmarks.rs` â€” Issue #817
+- `contracts/ip_registry/src/invariant_tests.rs` â€” Tracked in separate issue
 
 Any **new** merge-conflict FIXMEs outside the allowlist will block merge.
 
@@ -107,6 +131,18 @@ Any **new** merge-conflict FIXMEs outside the allowlist will block merge.
 - Address review feedback with new commits (no force-pushing during review)
 - Use "Squash and merge" for single-commit clarity when appropriate
 
+## Code Ownership
+The repository uses a `.github/CODEOWNERS` file to automatically request review from the responsible team whenever a PR touches an owned path.
+
+| Path | Owner team | Rationale |
+|------|------------|-----------|
+| `/contracts/` | `@AtomicIP/contracts` | Soroban smart contracts — security-critical |
+| `/api-server/` | `@AtomicIP/backend` | HTTP API and cache layer |
+| `/deploy/` | `@AtomicIP/devops` | Deployment manifests |
+| `/.github/workflows/` | `@AtomicIP/devops`, `@AtomicIP/core` | CI/CD pipelines |
+| Everything else | `@AtomicIP/core` | Default fallback |
+
+**Required review from code owners** is enforced in branch protection for `main`. A PR that touches an owned path cannot be merged until the designated owner team approves it. If you need to modify an owner mapping, update `.github/CODEOWNERS` and get approval from `@AtomicIP/core`.
 ## Branch Protection Rules
 
 The following checks are **required to pass** before merging to `main`:
@@ -122,34 +158,34 @@ The following checks are **required to pass** before merging to `main`:
 | JavaScript Format | Automated | Consistent styling |
 | JavaScript Tests | Automated | Functional correctness |
 
-**At least 1 approval** is required from the team.
+**At least 1 approval** is required from the team. For paths listed in CODEOWNERS, the approving reviewer must be a member of the designated owner team.
 
 ## Areas of Contribution
 
 ### Smart Contracts (Rust)
 
-- `/contracts` — Soroban contracts
+- `/contracts` â€” Soroban contracts
 - Test coverage for new features
 - Performance optimizations
 - Security audits and fixes
 
 ### API Server (Rust)
 
-- `/api-server` — HTTP API and cache layer
+- `/api-server` â€” HTTP API and cache layer
 - Load balancer improvements
 - Integration testing
 - Redis interaction fixes
 
 ### JavaScript SDK & Tests
 
-- `/src` — SDK and utilities (JSDoc-annotated)
-- `/tests` — Integration and unit tests
+- `/src` â€” SDK and utilities (JSDoc-annotated)
+- `/tests` â€” Integration and unit tests
 - Type safety (expanding JSDoc coverage)
 - Documentation and examples
 
 ### Documentation
 
-- `/docs` — Architecture, design docs
+- `/docs` â€” Architecture, design docs
 - README updates
 - API reference improvements
 - Deployment guides
@@ -285,7 +321,7 @@ If you need to update dependencies manually:
 4. Commit with message: `chore(deps): update dependency-name to X.Y.Z`
 5. Open PR for review
 
-Never force-update dependencies or ignore Dependabot PRs — stale dependencies create security risks and compatibility issues.
+Never force-update dependencies or ignore Dependabot PRs â€” stale dependencies create security risks and compatibility issues.
 
 ## Questions?
 
@@ -294,4 +330,4 @@ Never force-update dependencies or ignore Dependabot PRs — stale dependencies 
 - Open an issue for discussion
 - Reach out to maintainers
 
-Thank you for contributing to Atomic Patent! 🚀
+Thank you for contributing to Atomic Patent! ðŸš€

@@ -1,7 +1,9 @@
 const {
   BatchScheduler,
   SCHEDULED,
+  RUNNING,
   COMPLETED,
+  FAILED,
   CANCELLED
 } = require('../batch/batchScheduler');
 
@@ -47,5 +49,77 @@ describe('BatchScheduler', () => {
     const [result] = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'));
     expect(result.status).toBe('FAILED');
     expect(result.error).toBe('worker unavailable');
+  });
+
+  test('runs each due batch once when runDue calls overlap (#1427)', async () => {
+    const scheduler = new BatchScheduler();
+    const executorA = jest.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return 'a';
+    });
+    const executorB = jest.fn(async () => 'b');
+    const at = new Date('2026-01-01T00:00:00Z');
+    scheduler.schedule({ batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] }, at, executorA);
+    scheduler.schedule({ batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] }, at, executorB);
+
+    const now = new Date('2026-01-01T00:00:01Z');
+    const [first, second] = await Promise.all([scheduler.runDue(now), scheduler.runDue(now)]);
+
+    expect(executorA).toHaveBeenCalledTimes(1);
+    expect(executorB).toHaveBeenCalledTimes(1);
+    expect(first.map((r) => r.batchId)).toEqual(['batch-a', 'batch-b']);
+    expect(second).toEqual([]);
+    expect(scheduler.getStatus('batch-a').status).toBe(COMPLETED);
+    expect(scheduler.getStatus('batch-b').status).toBe(COMPLETED);
+  });
+
+  test('fails a batch whose executor never settles and keeps running later batches (#1428)', async () => {
+    const scheduler = new BatchScheduler({ executorTimeoutMs: 20 });
+    const at = new Date('2026-01-01T00:00:00Z');
+    const hung = jest.fn(() => new Promise(() => {}));
+    const later = jest.fn(async () => 'ok');
+    scheduler.schedule({ batchId: 'batch-hung', operations: [{ swapId: 'swap-h' }] }, at, hung);
+    scheduler.schedule({ batchId: 'batch-later', operations: [{ swapId: 'swap-l' }] }, at, later);
+
+    const results = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'));
+
+    expect(results.map((r) => [r.batchId, r.status])).toEqual([
+      ['batch-hung', FAILED],
+      ['batch-later', COMPLETED],
+    ]);
+    expect(results[0].error).toMatch(/timed out after 20ms/);
+    expect(later).toHaveBeenCalledTimes(1);
+    expect(scheduler.getStatus('batch-hung').status).toBe(FAILED);
+  });
+
+  test('rejects a non-positive executor timeout', () => {
+    expect(() => new BatchScheduler({ executorTimeoutMs: 0 })).toThrow(RangeError);
+    expect(() => new BatchScheduler({ executorTimeoutMs: -5 })).toThrow(RangeError);
+    expect(() => new BatchScheduler({ executorTimeoutMs: Infinity })).toThrow(RangeError);
+  });
+
+  test('marks due batches RUNNING before the first executor settles', async () => {
+    const scheduler = new BatchScheduler();
+    let releaseFirst;
+    scheduler.schedule(
+      { batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] },
+      new Date('2026-01-01T00:00:00Z'),
+      () => new Promise((resolve) => { releaseFirst = resolve; })
+    );
+    scheduler.schedule(
+      { batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] },
+      new Date('2026-01-01T00:00:00Z'),
+      jest.fn()
+    );
+
+    const now = new Date('2026-01-01T00:00:01Z');
+    const running = scheduler.runDue(now);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(scheduler.getStatus('batch-b').status).toBe(RUNNING);
+    expect(scheduler.cancel.bind(scheduler, 'batch-b')).toThrow(/cannot be cancelled/);
+
+    releaseFirst('done');
+    await running;
   });
 });

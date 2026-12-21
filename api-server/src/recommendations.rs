@@ -174,6 +174,7 @@ mod tests {
             commitment_hash: String::new(),
             timestamp: 1,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         }
     }
 

@@ -9,16 +9,21 @@ set -euo pipefail
 
 URL="${1:-http://localhost:8080}"
 DETAILED=false
-[[ "${2:-}" == "--detailed" ]] && DETAILED=true
+if [[ "${2:-}" == "--detailed" ]]; then
+    DETAILED=true
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-ok()   { echo -e "${GREEN}✓ $*${NC}"; }
-warn() { echo -e "${YELLOW}⚠ $*${NC}"; }
-fail() { echo -e "${RED}✗ $*${NC}"; exit 1; }
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string.
+ok()   { printf "${GREEN}✓ %s${NC}\n" "$*"; }
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string.
+warn() { printf "${YELLOW}⚠ %s${NC}\n" "$*"; }
+# shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string.
+fail() { printf "${RED}✗ %s${NC}\n" "$*"; exit 1; }
 
 echo "Health Check: $URL"
 echo ""
@@ -31,8 +36,8 @@ if [[ -z "$RESPONSE" ]]; then
     fail "Cannot reach health endpoint at $HEALTH_URL"
 fi
 
-STATUS=$(echo "$RESPONSE" | jq -r '.status // "unknown"' 2>/dev/null)
-UPTIME=$(echo "$RESPONSE" | jq -r '.uptime_seconds // "unknown"' 2>/dev/null)
+STATUS=$(printf '%s' "$RESPONSE" | jq -r '.status // "unknown"' 2>/dev/null)
+UPTIME=$(printf '%s' "$RESPONSE" | jq -r '.uptime_seconds // "unknown"' 2>/dev/null)
 
 if [[ "$STATUS" == "healthy" ]]; then
     ok "Overall status: healthy (uptime: ${UPTIME}s)"
@@ -47,8 +52,8 @@ if [[ "$DETAILED" == true ]]; then
     echo ""
     echo "Component Health:"
     for component in contract_connectivity database cache memory disk; do
-        COMP_STATUS=$(echo "$RESPONSE" | jq -r ".components.$component.status // \"unknown\"" 2>/dev/null)
-        COMP_LATENCY=$(echo "$RESPONSE" | jq -r ".components.$component.latency_ms // \"0\"" 2>/dev/null)
+        COMP_STATUS=$(printf '%s' "$RESPONSE" | jq -r --arg c "$component" '.components[$c].status // "unknown"' 2>/dev/null)
+        COMP_LATENCY=$(printf '%s' "$RESPONSE" | jq -r --arg c "$component" '.components[$c].latency_ms // "0"' 2>/dev/null)
         if [[ "$COMP_STATUS" == "healthy" ]]; then
             ok "${component}: ${COMP_STATUS} (${COMP_LATENCY}ms)"
         else
@@ -66,7 +71,8 @@ else
 fi
 
 # API endpoint check
-API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/v1/ip/1" 2>/dev/null || echo "000")
+API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/v1/ip/1" 2>/dev/null || true)
+API_STATUS="${API_STATUS:-000}"
 if [[ "$API_STATUS" != "000" ]]; then
     ok "API endpoint responds (HTTP $API_STATUS)"
 else

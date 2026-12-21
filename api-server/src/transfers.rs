@@ -369,4 +369,54 @@ mod tests {
             StatusCode::FORBIDDEN
         );
     }
+
+    #[test]
+    fn transfer_ids_do_not_collide_across_processes() {
+        const PROBE: &str = "ATOMICIP_TRANSFER_ID_PROCESS_PROBE";
+
+        if std::env::var_os(PROBE).is_some() {
+            let transfer = create(request(10), 1).expect("probe transfer should be created");
+            println!("TRANSFER_ID={}", transfer.id);
+            return;
+        }
+
+        fn id_from_fresh_process(probe: &str) -> u64 {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                .args(["--exact", "transfers::tests::transfer_ids_do_not_collide_across_processes", "--nocapture"])
+                .env(probe, "1")
+                .output()
+                .expect("child test process should start");
+            assert!(output.status.success(), "child test process failed: {}", String::from_utf8_lossy(&output.stderr));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("TRANSFER_ID=")?.parse().ok())
+                .expect("child process should print its generated transfer ID")
+        }
+
+        let first = id_from_fresh_process(PROBE);
+        let second = id_from_fresh_process(PROBE);
+        assert_ne!(first, second, "independent processes must not generate colliding transfer IDs");
+    }
+
+    #[test]
+    fn repeated_mutations_do_not_duplicate_escrow_or_settlement() {
+        let created = create(request(500), 1).unwrap();
+        let first_validation = validate(created.id).unwrap();
+        assert_eq!(first_validation.status, TransferStatus::Validated);
+
+        // A retried validation must not move the transfer into a second state.
+        assert!(matches!(validate(created.id), Err(TransferError::InvalidState(_))));
+
+        let settled = fund_escrow(created.id, 500, 2).unwrap();
+        assert_eq!(settled.status, TransferStatus::Settled);
+        assert_eq!(settled.escrow_amount, 500);
+        assert_eq!(settled.settled_at, Some(2));
+
+        // Retrying the funding request cannot add a second deposit or settlement.
+        assert!(matches!(fund_escrow(created.id, 500, 3), Err(TransferError::InvalidState(_))));
+        let unchanged = get(created.id).unwrap();
+        assert_eq!(unchanged.escrow_amount, 500);
+        assert_eq!(unchanged.settled_at, Some(2));
+    }
 }

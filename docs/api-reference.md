@@ -922,22 +922,51 @@ pub struct CategoryInfo {
 | `InvalidCategoryHash` | 32 | Category hash is all zeros |
 | `InvalidCategoryDepth` | 33 | Category path exceeds `MAX_CATEGORY_DEPTH` |
 | `CategoryNotFound` | 34 | Category hash not registered |
+| `CategoryQuotaExceeded` | 90 | Caller already has as many registered category paths as the quota allows (#1503) |
 
 ### `register_category_path`
 
 Register a category path and compute its hash. Stores the depth for subsequent validation.
 
 ```rust
-pub fn register_category_path(env: Env, path: Bytes) -> BytesN<32>
+pub fn register_category_path(env: Env, caller: Address, path: Bytes) -> BytesN<32>
 ```
 
 | Parameter | Type | Description |
 |---|---|---|
+| `caller` | `Address` | Account registering the path. Must authorize the call (#1503). |
 | `path` | `Bytes` | Human-readable path, e.g. `b"Software/Cryptography/ZK-Proofs"` |
 
 **Returns:** The SHA-256 hash of the path as `BytesN<32>`.
 
+Each distinct path the caller registers first counts once toward that caller's quota.
+The default quota is `DEFAULT_CATEGORY_QUOTA` (100). The admin can change it with
+`set_category_quota`. Re-registering a path that already exists does not use quota and
+keeps its original registrant. A registration fee is not charged.
+
 Panics with `InvalidCategoryDepth` if the path exceeds `MAX_CATEGORY_DEPTH` segments.
+Panics with `CategoryQuotaExceeded` if the caller is at quota and the path is new. The
+depth check runs first, so a rejected path never uses quota.
+
+### `set_category_quota`
+
+Admin only. Sets the maximum number of distinct category paths one caller may register.
+A quota of `0` blocks new paths for everyone. Lowering the quota does not remove paths
+that were already registered.
+
+```rust
+pub fn set_category_quota(env: Env, quota: u32)
+```
+
+### `get_category_quota` / `get_category_count`
+
+```rust
+pub fn get_category_quota(env: Env) -> u32
+pub fn get_category_count(env: Env, caller: Address) -> u32
+```
+
+`get_category_quota` returns the configured quota, or `DEFAULT_CATEGORY_QUOTA` if none is set.
+`get_category_count` returns how many distinct paths the caller has registered.
 
 ### `validate_category`
 
@@ -994,7 +1023,7 @@ Returns an empty vector if the owner has no categories.
 ```rust
 // Register a hierarchical category
 let path = Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs");
-let cat_hash = client.register_category_path(&path);
+let cat_hash = client.register_category_path(&owner, &path);
 
 // Assign IP to category
 client.assign_ip_to_category(&ip_id, &cat_hash);
@@ -1556,6 +1585,46 @@ fn fund_insurance_pool(env: Env, funder: Address, token: Address, amount: i128)
 Funder-authorized. Transfers `amount` of `token` into the contract and credits
 it to that token's insurance pool. Panics with `PriceTooSmall` (3) if `amount`
 is not positive. Publishes `ins_fund` with an `InsurancePoolFundedEvent`.
+The amount is also credited to the funder's own contribution, readable with
+`get_funder_balance`.
+
+### `get_funder_balance`
+
+```rust
+fn get_funder_balance(env: Env, funder: Address, token: Address) -> i128
+```
+
+Read-only. The total `funder` has contributed to the token's pool and not yet
+withdrawn. Premiums are not counted, so a buyer or seller reads zero.
+
+### `withdraw_funder_balance`
+
+```rust
+fn withdraw_funder_balance(env: Env, funder: Address, token: Address, amount: i128)
+```
+
+Funder-authorized. Withdraws part or all of the funder's own contribution to
+their address. Two limits apply, and the first one that fails is reported:
+
+| Error | Code | Meaning |
+|---|---:|---|
+| `InvalidWithdrawalAmount` | 93 | `amount` is not positive |
+| `InsufficientFunderBalance` | 95 | `amount` exceeds the funder's recorded contribution |
+| `InsufficientUnreservedBalance` | 94 | `amount` exceeds the pool's unreserved balance (`balance - reserved`), so the withdrawal would draw on coverage that backs an outstanding policy |
+
+Publishes `ins_wd` with an `InsurancePoolWithdrawnEvent`.
+
+### `withdraw_insurance_pool`
+
+```rust
+fn withdraw_insurance_pool(env: Env, admin: Address, token: Address, amount: i128)
+```
+
+Admin-only. Sends up to the pool's unreserved balance to the admin. Reserved
+coverage can never leave the pool through this path, and an under-collateralized
+pool has no withdrawable balance. Panics with `Unauthorized` (23),
+`InvalidWithdrawalAmount` (93) or `InsufficientUnreservedBalance` (94). Publishes
+`ins_wd`.
 
 ### Premium calculation
 
@@ -1586,3 +1655,121 @@ Soroban smart contract RPC operations (read calls, simulation, ledger entry quer
 - **Queue Capacity (`max_queue_size`, default: 1000):** Maximum total depth of queued plus active requests. When this threshold is exceeded, additional incoming requests are immediately rejected with **HTTP 503 Service Unavailable**.
 - **Request Timeout (`request_timeout`, default: 30s):** Maximum time a request is permitted to wait in the queue for a concurrency slot. If the timeout expires before a slot becomes available, the server returns **HTTP 408 Request Timeout**.
 - **Client Backoff & Retry Strategy:** Clients receiving `503 Service Unavailable` or `408 Request Timeout` should apply exponential backoff with randomized jitter before retrying.
+
+## Admin controls and IP expiry getter (#1504–#1507)
+
+### `pause` / `unpause` / `is_paused` (#1504)
+
+Emergency pause for the IP registry. While paused, `commit_ip`, `batch_commit_ip`, `transfer_ip`, `revoke_ip`, `batch_escrow_commitments`, `release_batch_escrow` and `cancel_batch_escrow` panic with `ContractPaused`. Read-only functions and `verify_commitment` remain available.
+
+#### Signature
+
+```rust
+pub fn pause(env: Env)
+pub fn unpause(env: Env)
+pub fn is_paused(env: Env) -> bool
+```
+
+#### Authorization
+
+`pause` and `unpause` require authorization from the stored admin. `is_paused` is read-only.
+
+#### Events
+
+Emits `paused` with `(paused: bool, admin: Address)` each time the state changes. Calling `pause` on an already-paused registry (or `unpause` on an active one) changes nothing and emits no event.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `NotInitialized` | 36 | No admin is configured |
+| `ContractPaused` | 88 | A gated entry point is called while paused |
+
+### `reinstate_ip` (#1505)
+
+Restores a revoked IP to active status. The IP keeps its ID and commitment hash.
+
+#### Signature
+
+```rust
+pub fn reinstate_ip(env: Env, ip_id: u64, reason: soroban_sdk::String)
+```
+
+#### Authorization
+
+Requires authorization from the stored admin.
+
+#### Events
+
+Emits `reinst` with topics `(reinst, owner)` and data `(ip_id, reason, revoked_at)`. `revoked_at` is the ledger timestamp of the revocation being undone. For IPs revoked before that timestamp was recorded, it is read from the audit trail; it is `0` if neither source has it.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `IpNotFound` | 1 | IP does not exist |
+| `IpNotRevoked` | 89 | IP is active, including a second reinstatement of the same IP |
+| `CommitmentHashConflict` | 90 | The commitment hash is held by a different owner, or by another active IP of the same owner |
+
+### `get_ip_expiry` (#1506)
+
+Returns the expiry configured by `set_ip_expiry` as `(expiry_timestamp, grace_period_seconds)`.
+
+#### Signature
+
+```rust
+pub fn get_ip_expiry(env: Env, ip_id: u64) -> Option<(u64, u64)>
+```
+
+#### Returns
+
+- `Some((expiry_timestamp, grace_period_seconds))` when an expiry is configured.
+- `None` when no expiry is configured, including after `set_ip_expiry` is called with `expiry_timestamp = 0`.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `IpNotFound` | 1 | IP does not exist |
+
+### `set_pow_difficulty` (#1507)
+
+Sets the network-wide proof-of-work difficulty (leading zero bits). Used by `get_pow_difficulty` and `verify_commitment_pow`.
+
+#### Signature
+
+```rust
+pub fn set_pow_difficulty(env: Env, new_difficulty: u32)
+```
+
+#### Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `new_difficulty` | `u32` | Must be between `MIN_POW_DIFFICULTY` (1) and `MAX_POW_DIFFICULTY` (32), inclusive |
+
+#### Authorization
+
+Requires authorization from the stored admin.
+
+#### Behavior
+
+Existing commitments keep the `IpPowDifficulty` they were created under. Only new reads of the network value see the change. Emits `pow_set` with `(old_difficulty, new_difficulty)`.
+
+#### Panics
+
+| Error | Code | Condition |
+|---|---|---|
+| `NotInitialized` | 36 | No admin is configured |
+| `PowDifficultyOutOfBounds` | 91 | `new_difficulty` is outside `[1, 32]` |
+
+---
+
+## Atomic Swap: Supported-Token Errors
+
+`remove_supported_token` (admin only) reports each refusal with a dedicated error code.
+
+| Error | Code | Description |
+|---|---|---|
+| `TokenRemovalUnsupported` | 100 | Removal of a non-default supported token is not implemented yet. The token stays enabled. |
+| `CannotRemoveDefaultToken` | 101 | The default token cannot be removed. The token stays enabled. |

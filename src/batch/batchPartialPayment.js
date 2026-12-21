@@ -10,21 +10,32 @@
  *    swaps are fully paid.
  *  - Swaps that reach full payment are marked COMPLETED.
  *  - Swaps that receive a partial payment remain PENDING.
+ *
+ * Money: all amounts are integers in minor units (see batchMoney.js). Equality
+ * checks such as "fully paid" are therefore exact; float residuals such as
+ * 1.1102230246251565e-16 cannot occur. Fractional amounts are rejected.
  */
+
+const { assertMinorUnits, sumMinorUnits, floorDivExact } = require("./batchMoney");
 
 const MAX_BATCH_SIZE = 100;
 
 // ── Validation ────────────────────────────────────────────────────────────────
+
+function assertPositiveMinorUnits(value, label) {
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new RangeError(`${label} must be a positive integer in minor units.`);
+}
 
 function validateSwapEntry(swap, index) {
   if (!swap || typeof swap !== "object")
     throw new TypeError(`Entry at index ${index} must be an object.`);
   if (!swap.swapId)
     throw new TypeError(`Entry at index ${index}: swapId is required.`);
-  if (typeof swap.totalPrice !== "number" || swap.totalPrice <= 0)
-    throw new RangeError(`Entry at index ${index}: totalPrice must be a positive number.`);
-  if (typeof swap.paidAmount !== "number" || swap.paidAmount < 0)
-    throw new RangeError(`Entry at index ${index}: paidAmount must be >= 0.`);
+  if (!Number.isSafeInteger(swap.totalPrice) || swap.totalPrice <= 0)
+    throw new RangeError(`Entry at index ${index}: totalPrice must be a positive integer in minor units.`);
+  if (!Number.isSafeInteger(swap.paidAmount) || swap.paidAmount < 0)
+    throw new RangeError(`Entry at index ${index}: paidAmount must be an integer >= 0 in minor units.`);
   if (swap.paidAmount > swap.totalPrice)
     throw new RangeError(`Entry at index ${index}: paidAmount (${swap.paidAmount}) exceeds totalPrice (${swap.totalPrice}).`);
 }
@@ -32,7 +43,7 @@ function validateSwapEntry(swap, index) {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /**
- * Calculate the remaining balance owed for a swap.
+ * Calculate the remaining balance owed for a swap (exact, in minor units).
  *
  * @param {object} swap  - { totalPrice, paidAmount }
  * @returns {number}
@@ -49,9 +60,15 @@ function remainingBalance(swap) {
  * @returns {number}
  */
 function installmentAmount(swap, installmentCount) {
-  if (typeof installmentCount !== "number" || installmentCount < 1)
-    throw new RangeError("installmentCount must be >= 1.");
-  return Math.ceil(swap.totalPrice / installmentCount);
+  if (!Number.isSafeInteger(installmentCount) || installmentCount < 1)
+    throw new RangeError("installmentCount must be an integer >= 1.");
+  return ceilDivExact(swap.totalPrice, installmentCount);
+}
+
+/** Exact ceiling division for non-negative safe integers (no intermediate overflow). */
+function ceilDivExact(numerator, denominator) {
+  const quotient = floorDivExact(numerator, denominator);
+  return numerator % denominator === 0 ? quotient : quotient + 1;
 }
 
 // ── Core ──────────────────────────────────────────────────────────────────────
@@ -64,8 +81,7 @@ function installmentAmount(swap, installmentCount) {
  * @returns {{ swapId, appliedAmount, newPaidAmount, remaining, status }}
  */
 function applyPartialPayment(swap, payment) {
-  if (typeof payment !== "number" || payment <= 0)
-    throw new RangeError("payment must be a positive number.");
+  assertPositiveMinorUnits(payment, "payment");
 
   const owed          = remainingBalance(swap);
   const appliedAmount = Math.min(payment, owed);
@@ -111,8 +127,7 @@ function processBatchPartialPayments(swaps, availableBalance, options = {}) {
     throw new TypeError("swaps must be a non-empty array.");
   if (swaps.length > MAX_BATCH_SIZE)
     throw new RangeError(`Batch size ${swaps.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);
-  if (typeof availableBalance !== "number" || availableBalance < 0)
-    throw new RangeError("availableBalance must be a non-negative number.");
+  assertMinorUnits(availableBalance, "availableBalance");
 
   swaps.forEach(validateSwapEntry);
 
@@ -190,13 +205,12 @@ function processBatchPartialPayments(swaps, availableBalance, options = {}) {
  */
 function calculateRemainingInstallments(swaps, installmentSize) {
   if (!Array.isArray(swaps)) throw new TypeError("swaps must be an array.");
-  if (typeof installmentSize !== "number" || installmentSize <= 0)
-    throw new RangeError("installmentSize must be a positive number.");
+  assertPositiveMinorUnits(installmentSize, "installmentSize");
 
   return swaps.map((swap, i) => {
     validateSwapEntry(swap, i);
     const owed                  = remainingBalance(swap);
-    const installmentsRemaining = Math.ceil(owed / installmentSize);
+    const installmentsRemaining = ceilDivExact(owed, installmentSize);
     const nextPaymentAmount     = Math.min(installmentSize, owed);
     return { swapId: swap.swapId, installmentsRemaining, nextPaymentAmount, owed };
   });
@@ -212,8 +226,8 @@ function batchPaymentSummary(swaps) {
   if (!Array.isArray(swaps)) throw new TypeError("swaps must be an array.");
   swaps.forEach(validateSwapEntry);
 
-  const totalValue = swaps.reduce((s, sw) => s + sw.totalPrice, 0);
-  const totalPaid  = swaps.reduce((s, sw) => s + sw.paidAmount, 0);
+  const totalValue = sumMinorUnits(swaps.map((sw) => sw.totalPrice), "totalValue");
+  const totalPaid  = sumMinorUnits(swaps.map((sw) => sw.paidAmount), "totalPaid");
   const totalOwed  = totalValue - totalPaid;
 
   const swapSummaries = swaps.map((sw) => ({

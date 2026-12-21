@@ -20,7 +20,7 @@
  *   amount_i = floor(totalRoyalty × shareBps_i / BPS_DENOM)
  *
  * Dust (rounding residual):
- *   dust = totalRoyalty − Σ amount_i   [always 0 or 1 due to floor]
+ *   dust = totalRoyalty − Σ amount_i   [0 to n−1 units, one per floor()]
  *   Assigned entirely to the first beneficiary so total distributed == totalRoyalty.
  *
  * Seller proceeds:
@@ -30,6 +30,40 @@
 const BPS_DENOM           = 10_000;
 const MAX_ROYALTY_RATE_BPS = 3_000; // 30% ceiling
 
+function isValidBeneficiaryId(value) {
+  return (typeof value === 'string' && value.length > 0) || (typeof value === 'number' && Number.isFinite(value));
+}
+
+/**
+ * Resolve the beneficiary identifier from a beneficiary config entry.
+ *
+ * Canonical field: `beneficiaryId` (the same name used by payouts, the
+ * tracker and the distributor). The legacy field `id` is still accepted
+ * during migration (#1437). An entry with neither field is rejected.
+ *
+ * @param {object} beneficiary
+ * @param {number} index  - position in the beneficiaries array, for error messages
+ * @returns {string|number}
+ * @throws {TypeError} if neither field is a valid id, or if both are set and differ
+ */
+function resolveBeneficiaryId(beneficiary, index = 0) {
+  if (!beneficiary || typeof beneficiary !== 'object') {
+    throw new TypeError(`beneficiaries[${index}] must be an object.`);
+  }
+
+  const hasCanonical = isValidBeneficiaryId(beneficiary.beneficiaryId);
+  const hasLegacy = isValidBeneficiaryId(beneficiary.id);
+
+  if (!hasCanonical && !hasLegacy) {
+    throw new TypeError(`beneficiaries[${index}]: beneficiaryId is required.`);
+  }
+  if (hasCanonical && hasLegacy && beneficiary.beneficiaryId !== beneficiary.id) {
+    throw new TypeError(`beneficiaries[${index}]: beneficiaryId and id disagree.`);
+  }
+
+  return hasCanonical ? beneficiary.beneficiaryId : beneficiary.id;
+}
+
 /**
  * Calculate royalty payouts for a single transaction.
  *
@@ -37,8 +71,9 @@ const MAX_ROYALTY_RATE_BPS = 3_000; // 30% ceiling
  *   Gross sale price in token units. Must be a positive number.
  * @param {number} rateBps
  *   Royalty rate in basis points (0–3000).
- * @param {Array<{ id: string, shareBps: number }>} beneficiaries
+ * @param {Array<{ beneficiaryId: string, shareBps: number }>} beneficiaries
  *   Non-empty list of beneficiaries whose shareBps values sum to BPS_DENOM.
+ *   The legacy `id` field is accepted in place of `beneficiaryId` (#1437).
  *
  * @returns {{
  *   totalRoyalty: number,
@@ -58,11 +93,17 @@ function computeRoyaltyPayouts(salePrice, rateBps, beneficiaries) {
   if (!Array.isArray(beneficiaries) || beneficiaries.length === 0)
     throw new TypeError("beneficiaries must be a non-empty array.");
 
+  // Shares must sum to exactly BPS_DENOM. A tolerance here would let the
+  // dust-to-first rule below overpay the pool (issue #1438).
+  const totalShare = beneficiaries.reduce((s, b) => s + (b?.shareBps ?? 0), 0);
+  if (totalShare !== BPS_DENOM)
+    throw new RangeError(`Beneficiary shares must sum to exactly ${BPS_DENOM} bps (got ${totalShare}).`);
+
   // ── Core arithmetic ───────────────────────────────────────────────────────
   const totalRoyalty = salePrice === 0 ? 0 : Math.floor((salePrice * rateBps) / BPS_DENOM);
 
-  const payouts = beneficiaries.map((b) => ({
-    beneficiaryId: b.id,
+  const payouts = beneficiaries.map((b, i) => ({
+    beneficiaryId: resolveBeneficiaryId(b, i),
     shareBps:      b.shareBps,
     amount:        salePrice === 0 ? 0 : Math.floor((totalRoyalty * b.shareBps) / BPS_DENOM),
   }));
@@ -81,4 +122,4 @@ function computeRoyaltyPayouts(salePrice, rateBps, beneficiaries) {
   };
 }
 
-module.exports = { computeRoyaltyPayouts, BPS_DENOM, MAX_ROYALTY_RATE_BPS };
+module.exports = { computeRoyaltyPayouts, resolveBeneficiaryId, BPS_DENOM, MAX_ROYALTY_RATE_BPS };

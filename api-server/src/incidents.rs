@@ -880,7 +880,7 @@ mod tests {
         )
         .expect("valid payload");
         assert_eq!(hook.alerts.len(), 1);
-        assert_eq!(hook.alerts[0].status, "firing");
+        assert_eq!(hook.alerts[0].status, AlertmanagerStatus::Firing);
     }
 
     #[test]

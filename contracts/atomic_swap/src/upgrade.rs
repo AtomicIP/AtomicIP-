@@ -131,8 +131,11 @@ pub fn check_schema_compatibility(
 
     // 2. No function removed or signature changed.
     for i in 0..current.functions.len() {
-        let cur_fn = current.functions.get(i).unwrap();
-        match find_function(&new_schema.functions, &cur_fn.name) {
+        let cur_fn = current
+            .functions
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
+        match find_function(&new_schema.functions, &cur_fn.name)? {
             None => return Err(ContractError::MissingFunc),
             Some(new_fn) => {
                 if new_fn.signature != cur_fn.signature {
@@ -144,8 +147,11 @@ pub fn check_schema_compatibility(
 
     // 3. No error code removed or renumbered.
     for i in 0..current.errors.len() {
-        let cur_err = current.errors.get(i).unwrap();
-        match find_error(&new_schema.errors, &cur_err.name) {
+        let cur_err = current
+            .errors
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
+        match find_error(&new_schema.errors, &cur_err.name)? {
             None => return Err(ContractError::MissingFunc),
             Some(new_err) => {
                 if new_err.code != cur_err.code {
@@ -157,8 +163,11 @@ pub fn check_schema_compatibility(
 
     // 4. No storage key removed.
     for i in 0..current.storage_keys.len() {
-        let cur_key = current.storage_keys.get(i).unwrap();
-        if !contains_string(&new_schema.storage_keys, &cur_key) {
+        let cur_key = current
+            .storage_keys
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
+        if !contains_string(&new_schema.storage_keys, &cur_key)? {
             return Err(ContractError::MissingFunc);
         }
     }
@@ -196,33 +205,50 @@ pub fn validate_upgrade(
 
 // ── Private search helpers ────────────────────────────────────────────────────
 
-fn find_function(haystack: &Vec<FunctionEntry>, name: &String) -> Option<FunctionEntry> {
+// Each helper returns `Err(UpgradeSchemaMalformed)` instead of panicking if an
+// index that should be in bounds is not. A panic would abort the upgrade check
+// rather than reporting a structured error (#1519).
+
+fn find_function(
+    haystack: &Vec<FunctionEntry>,
+    name: &String,
+) -> Result<Option<FunctionEntry>, ContractError> {
     for i in 0..haystack.len() {
-        let entry = haystack.get(i).unwrap();
+        let entry = haystack
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
         if &entry.name == name {
-            return Some(entry);
+            return Ok(Some(entry));
         }
     }
-    None
+    Ok(None)
 }
 
-fn find_error(haystack: &Vec<ErrorEntry>, name: &String) -> Option<ErrorEntry> {
+fn find_error(
+    haystack: &Vec<ErrorEntry>,
+    name: &String,
+) -> Result<Option<ErrorEntry>, ContractError> {
     for i in 0..haystack.len() {
-        let entry = haystack.get(i).unwrap();
+        let entry = haystack
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
         if &entry.name == name {
-            return Some(entry);
+            return Ok(Some(entry));
         }
     }
-    None
+    Ok(None)
 }
 
-fn contains_string(haystack: &Vec<String>, needle: &String) -> bool {
+fn contains_string(haystack: &Vec<String>, needle: &String) -> Result<bool, ContractError> {
     for i in 0..haystack.len() {
-        if &haystack.get(i).unwrap() == needle {
-            return true;
+        let value = haystack
+            .get(i)
+            .ok_or(ContractError::UpgradeSchemaMalformed)?;
+        if &value == needle {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 // ── Schema builder ────────────────────────────────────────────────────────────
@@ -335,6 +361,8 @@ pub fn build_v1_schema(env: &Env) -> ContractSchema {
     e!("HashlockNotMet",                        69);
     e!("TimelockExpired",                       70);
     e!("InvalidReputationPenalty",               83);
+    e!("TokenRemovalUnsupported",               100);
+    e!("CannotRemoveDefaultToken",              101);
 
     let mut storage_keys: Vec<String> = Vec::new(env);
 
@@ -659,5 +687,103 @@ mod tests {
             Ok(()),
             "v2 with an additive function must be accepted"
         );
+    }
+
+    // ── 5. Mismatched entry counts return a structured error (#1519) ─────────
+    //
+    // Each case shrinks one section of the new schema below the current one.
+    // The check must return an error for it, never panic.
+
+    /// One function dropped from the new schema.
+    #[test]
+    fn test_fewer_functions_returns_error_not_panic() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.functions.pop_back();
+        assert_eq!(
+            check_schema_compatibility(&v1, &v2),
+            Err(ContractError::MissingFunc)
+        );
+    }
+
+    /// Every function dropped from the new schema.
+    #[test]
+    fn test_no_functions_returns_error_not_panic() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.functions = Vec::new(&env);
+        assert_eq!(
+            check_schema_compatibility(&v1, &v2),
+            Err(ContractError::MissingFunc)
+        );
+    }
+
+    /// Every error code dropped from the new schema.
+    #[test]
+    fn test_no_error_codes_returns_error_not_panic() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.errors = Vec::new(&env);
+        assert_eq!(
+            check_schema_compatibility(&v1, &v2),
+            Err(ContractError::MissingFunc)
+        );
+    }
+
+    /// One error code dropped from the new schema.
+    #[test]
+    fn test_fewer_error_codes_returns_error_not_panic() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.errors.pop_back();
+        assert_eq!(
+            check_schema_compatibility(&v1, &v2),
+            Err(ContractError::MissingFunc)
+        );
+    }
+
+    /// Every storage key dropped from the new schema.
+    #[test]
+    fn test_no_storage_keys_returns_error_not_panic() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.storage_keys = Vec::new(&env);
+        assert_eq!(
+            check_schema_compatibility(&v1, &v2),
+            Err(ContractError::MissingFunc)
+        );
+    }
+
+    /// Shrinking all three sections at once is still a structured error.
+    #[test]
+    fn test_mismatched_counts_in_every_section_returns_error() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let mut v2 = bump_version(&v1);
+        v2.functions.pop_back();
+        v2.errors.pop_back();
+        v2.storage_keys.pop_back();
+        assert!(check_schema_compatibility(&v1, &v2).is_err());
+    }
+
+    /// An empty current schema has nothing to compare, so any version bump
+    /// with more entries is accepted rather than indexing past its end.
+    #[test]
+    fn test_empty_current_schema_accepts_new_schema() {
+        let env = Env::default();
+        let v1 = build_v1_schema(&env);
+        let empty = ContractSchema {
+            version: 1,
+            functions: Vec::new(&env),
+            errors: Vec::new(&env),
+            storage_keys: Vec::new(&env),
+        };
+        let v2 = bump_version(&v1);
+        assert_eq!(check_schema_compatibility(&empty, &v2), Ok(()));
     }
 }

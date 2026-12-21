@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn test_resolve_unregistered_returns_missing_dependency() {
         let container = ServiceContainer::new();
-        let err = container.resolve::<MockService>().unwrap_err();
+        let err = container.resolve::<MockService>().err().unwrap();
         assert!(matches!(err, DiError::MissingDependency(_)));
         assert!(err.to_string().contains("dependency not registered"));
     }
@@ -522,14 +522,14 @@ mod tests {
     #[test]
     fn test_resolve_rpc_client_unregistered_returns_missing_dependency() {
         let container = ServiceContainer::new();
-        let err = container.resolve_rpc_client().unwrap_err();
+        let err = container.resolve_rpc_client().err().unwrap();
         assert_eq!(err, DiError::MissingDependency("SorobanRpcClient".to_string()));
     }
 
     #[test]
     fn test_resolve_query_client_unregistered_returns_missing_dependency() {
         let container = ServiceContainer::new();
-        let err = container.resolve_query_client().unwrap_err();
+        let err = container.resolve_query_client().err().unwrap();
         assert_eq!(err, DiError::MissingDependency("SorobanQueryClient".to_string()));
     }
 
@@ -543,10 +543,10 @@ mod tests {
         })
         .join();
 
-        let err = container.resolve::<MockService>().unwrap_err();
+        let err = container.resolve::<MockService>().err().unwrap();
         assert_eq!(err, DiError::LockPoisoned);
         assert_eq!(
-            container.resolve_rpc_client().unwrap_err(),
+            container.resolve_rpc_client().err().unwrap(),
             DiError::LockPoisoned
         );
     }

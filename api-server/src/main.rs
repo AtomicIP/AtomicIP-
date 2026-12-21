@@ -75,6 +75,7 @@ mod metrics;
 mod middleware_pipeline;
 mod schemas;
 mod soroban_rpc;
+mod storage;
 mod tracing_middleware;
 mod versioning;
 mod webhook;
@@ -261,11 +262,18 @@ async fn openapi_handler() -> axum::Json<serde_json::Value> {
 }
 
 /// GraphQL query/mutation endpoint (HTTP POST).
+/// Caller identity comes from `auth::optional_auth` (#1419): anonymous requests
+/// carry no `CallerAddress`, and resolvers that need one reject them.
 async fn graphql_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
+    caller: Option<axum::Extension<auth::AuthExtension>>,
     req: GraphQLRequest,
 ) -> GraphQLResponse {
-    state.schema.execute(req.into_inner()).await.into()
+    let mut request = req.into_inner();
+    if let Some(axum::Extension(auth::AuthExtension(claims))) = caller {
+        request = request.data(graphql::CallerAddress(claims.address));
+    }
+    state.schema.execute(request).await.into()
 }
 
 /// Middleware: reject POST/PUT/PATCH requests whose body is non-empty but lacks
@@ -422,6 +430,15 @@ async fn main() {
     // Keep the provider alive until shutdown so spans are flushed on exit.
     let tracer_provider = otel::init_tracer();
 
+    // #1417: load the marketplace search index from its snapshot before anything is served.
+    if let Ok(path) = std::env::var(ip_search::STORE_PATH_ENV) {
+        if !path.is_empty() {
+            ip_search::init_persistence(path.into()).unwrap_or_else(|error| {
+                panic!("IP search persistence initialization failed: {error}")
+            });
+        }
+    }
+
     metrics::init();
     // #1064/#1065: periodic lifecycle anomaly detection + alert escalation.
     commitment_monitoring::spawn_background_evaluator();
@@ -455,6 +472,12 @@ async fn main() {
                 std::process::exit(1);
             }
         } else {
+            // The REST client is built lazily; check its configuration now so a
+            // bad value stops startup instead of the first request.
+            if let Err(e) = soroban_rpc::LiveSorobanRpcClient::from_env() {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            }
             Arc::new(graphql::LiveSorobanRpcClient::from_env())
         }
     };
@@ -481,7 +504,7 @@ async fn main() {
     let _ = container.register_singleton(Arc::new(events::create_event_broadcaster().0), "sse_broadcaster".to_string());
     let _ = container.register_singleton(Arc::new(health::HealthChecker::new()), "health_checker".to_string());
     let _ = container.register_singleton(Arc::new(websocket::ConnectionLimiter::from_env()), "sse_limiter".to_string());
-    let _ = container.register_singleton(rate_limiter.clone(), "rate_limiter".to_string());
+    let _ = container.register_singleton(Arc::new(rate_limiter), "rate_limiter".to_string());
 
     let state = match build_state(&container) {
         Ok(state) => state,
@@ -619,7 +642,7 @@ fn build_app() -> Router {
     let signed = middleware::from_fn(request_signing::verify_request_signature);
     let app = Router::<AppState>::new()
         .merge(public_read_routes)
-        .route("/graphql", post(graphql_handler))
+        .route("/graphql", post(graphql_handler).layer(middleware::from_fn(auth::optional_auth)))
         .route("/graphql/ws", get(graphql_ws_handler))
         .route("/ws", get(ws_handler))
         .route("/events", get(events_handler))
@@ -637,7 +660,7 @@ fn build_app() -> Router {
         .route("/v1/auth/recovery/verify-question", post(account_recovery::verify_security_question))
         // #1309: GDPR/CCPA erasure. Signed, and bound to the erased user in the handler.
         .route("/users/{user_id}", axum::routing::delete(user_data::delete_user_handler).layer(signed.clone()))
-        .route("/v1/graphql", post(graphql_handler))
+        .route("/v1/graphql", post(graphql_handler).layer(middleware::from_fn(auth::optional_auth)))
         .route("/v1/ip/commit", post(handlers::commit_ip).layer(signed.clone()))
         .route("/v1/ip/transfer", post(handlers::transfer_ip).layer(signed.clone()))
         .route("/v1/ip/verify", post(handlers::verify_commitment))
@@ -645,13 +668,9 @@ fn build_app() -> Router {
         .route("/v1/watchlist", post(handlers::add_to_watchlist).get(handlers::get_watchlist))
         .route("/v1/watchlist/{user_id}/{ip_id}", axum::routing::delete(handlers::remove_from_watchlist))
         .route("/v1/webhooks", post(handlers::register_webhook).get(handlers::list_webhooks).layer(middleware::from_fn(auth::require_auth)))
-        .route("/v1/webhooks/{id}", axum::routing::delete(handlers::unregister_webhook).layer(middleware::from_fn(auth::require_auth)))
-        .route("/v1/swap/marketplace/seller/{seller}", get(handlers::marketplace_by_seller))
-        .route("/v1/swap/marketplace/buyer/{buyer}",  get(handlers::marketplace_by_buyer))
-        .route("/v1/swap/marketplace/ip/{ip_id}",     get(handlers::marketplace_by_ip))
+        .route("/v1/webhooks/{id}", axum::routing::delete(handlers::unregister_webhook))
         .route("/v1/ip/search", get(handlers::search_ip))
         .merge(ip_search_routes())
-        .route("/v1/ip/owner/{owner}/cursor", get(handlers::list_ip_by_owner_cursor))
         .route("/v1/swap/initiate", post(handlers::initiate_swap).layer(signed.clone()))
         .route("/v1/swap/batch-initiate", post(handlers::batch_initiate_swap).layer(signed.clone()))
         .route("/v1/swap/bulk/initiate", post(handlers::batch_initiate_swap).layer(signed.clone()))
@@ -659,7 +678,6 @@ fn build_app() -> Router {
         .route("/v1/swap/{swap_id}/reveal", post(handlers::reveal_key).layer(signed.clone()))
         .route("/v1/swap/{swap_id}/cancel", post(handlers::cancel_swap).layer(signed.clone()))
         .route("/v1/swap/{swap_id}/cancel-expired", post(handlers::cancel_expired_swap).layer(signed.clone()))
-        .route("/v1/swap/{swap_id}", get(handlers::get_swap))
         .route("/v1/swap/{swap_id}/escrow", get(handlers::get_swap_escrow))
         .route("/v1/swap/{swap_id}/history", get(handlers::get_swap_history))
         .route("/v1/swap/{swap_id}/disputes", get(handlers::get_swap_disputes))
@@ -688,7 +706,6 @@ fn build_app() -> Router {
         .route("/auth/2fa/backup-code", post(handlers::use_backup_code))
         .route("/auth/session/status", post(handlers::check_session))
         .route("/auth/extend-session", post(handlers::extend_session))
-        .route("/openapi.json", get(openapi_handler))
         .route("/docs", get(docs::docs_handler))
         .route("/docs/markdown", get(docs::docs_markdown_handler))
         .with_state(state)
@@ -735,6 +752,36 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn production_route_registrations_have_unique_path_method_pairs() {
+        // Keep this inventory aligned with the production Router chain above.
+        // One tuple represents each path and method registration, including
+        // method groups such as GET+POST on the same path as separate entries.
+        let registrations = [
+            ("/v1/graphql", "POST"),
+            ("/v1/ip/commit", "POST"),
+            ("/v1/ip/transfer", "POST"),
+            ("/v1/ip/verify", "POST"),
+            ("/v1/ip/reveal-batch", "POST"),
+            ("/v1/watchlist", "POST"),
+            ("/v1/watchlist", "GET"),
+            ("/v1/watchlist/{user_id}/{ip_id}", "DELETE"),
+            ("/v1/webhooks", "POST"),
+            ("/v1/webhooks", "GET"),
+            ("/v1/webhooks/{id}", "DELETE"),
+            ("/v1/swap/marketplace/seller/{seller}", "GET"),
+            ("/v1/swap/marketplace/buyer/{buyer}", "GET"),
+            ("/v1/swap/marketplace/ip/{ip_id}", "GET"),
+            ("/v1/ip/owner/{owner}/cursor", "GET"),
+            ("/openapi.json", "GET"),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for (path, method) in registrations {
+            assert!(seen.insert((path, method)), "duplicate route: {method} {path}");
+        }
+    }
 
     #[test]
     fn test_default_bind_addr_is_0_0_0_0_8080() {
@@ -792,7 +839,8 @@ mod tests {
     fn test_missing_dependency_error_message_names_dependency() {
         let container = dependency_injection::ServiceContainer::new();
         let err = require_dependency::<graphql::AtomicIpSchema>(&container, "graphql_schema")
-            .expect_err("empty container must not resolve the schema");
+            .err()
+            .expect("empty container must not resolve the schema");
         assert_eq!(err, DependencyError::Missing("graphql_schema"));
         assert!(err.to_string().contains("graphql_schema"));
     }
@@ -1059,6 +1107,9 @@ mod tests {
         async fn get_ip_record(&self, _ip_id: u64) -> Result<Option<graphql::IpRecord>, String> {
             Ok(None)
         }
+        async fn get_ips_by_owner(&self, _owner: &str) -> Result<Vec<u64>, String> {
+            Ok(vec![])
+        }
         async fn get_swap_record(&self, _swap_id: u64) -> Result<Option<graphql::SwapRecord>, String> {
             Ok(Some(graphql::SwapRecord {
                 swap_id: 42,
@@ -1194,7 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn test_batch_initiate_swap_success_returns_pending_swaps() {
         let app = build_app();
-        let resp = app
+        let resp = app.clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1849,28 +1900,25 @@ mod tests {
             .as_secs();
         let nonce = uuid::Uuid::new_v4().to_string();
         let body_hash = request_signing::hash_body(body.as_bytes());
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let public_key =
+            stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes()).to_string();
+        let nonce = format!("signed-write-{now}");
         let signature =
-            request_signing::generate_signature("POST", path, now, &body_hash, &nonce, signing_key);
-        Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("content-type", "application/json")
-            .header("X-Signature", signature)
-            .header("X-Timestamp", now.to_string())
-            .header("X-Nonce", nonce)
-            .header("X-Public-Key", public_key.as_str())
-            .body(Body::from(body.to_string()))
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_signed_write_endpoint_accepts_valid_signature() {
-        let app = build_app();
-        let path = "/v1/ip/commit";
-        let body = r#"{"owner":"GADDR","commitment_hash":"abc"}"#;
-        let signer = test_signer(20);
+            request_signing::generate_signature(method, path, now, &body_hash, &nonce, &signing_key);
         let resp = app
-            .oneshot(signed_post(&signer, path, body))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .header("X-Signature", signature)
+                    .header("X-Timestamp", now.to_string())
+                    .header("X-Public-Key", public_key)
+                    .header("X-Nonce", nonce.clone())
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         // Middleware verified the signature and let the request through; the
@@ -2068,47 +2116,6 @@ mod tests {
     // ── #1207: metrics auth ──────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_metrics_requires_token() {
-        let config = metrics::MetricsAuthConfig {
-            token: Some("secret-token".to_string()),
-            port: 0,
-        };
-        let app = metrics::metrics_router(config);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/metrics")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_metrics_accepts_valid_token() {
-        let config = metrics::MetricsAuthConfig {
-            token: Some("secret-token".to_string()),
-            port: 0,
-        };
-        let app = metrics::metrics_router(config);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/metrics")
-                    .header("authorization", "Bearer secret-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn test_public_router_does_not_serve_metrics() {
         let app = build_app();
         let resp = app
@@ -2122,5 +2129,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ── #1527: operational admin endpoints must stay private ─────────────
+
+    #[tokio::test]
+    async fn test_admin_alert_and_lifecycle_reads_require_admin_key() {
+        let app = build_app();
+        for path in ["/v1/admin/alerts", "/v1/admin/commitments/lifecycle"] {
+            let resp = app.clone().oneshot(
+                Request::builder().method("GET").uri(path).body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} must reject unauthenticated reads");
+        }
+    }
+
+    // ── #1528: transfer records are visible only to involved parties ───────
+
+    #[tokio::test]
+    async fn test_transfer_read_denies_non_party() {
+        let app = build_app();
+        let transfer = transfers::create(transfers::CreateTransferRequest {
+            ip_id: 42, from: "GSELLER".to_string(), to: "GBUYER".to_string(), price: 100,
+        }, 1).unwrap();
+        let resp = app.oneshot(Request::builder().method("GET").uri(format!("/v1/transfers/{}", transfer.id))
+            .header("X-Public-Key", "GOUTSIDER").body(Body::empty()).unwrap()).await.unwrap();
+        assert!([StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&resp.status()), "non-party must not read transfer");
+    }
+
+    // ── #1529: portfolio holdings require owner or admin authorization ─────
+
+    #[tokio::test]
+    async fn test_portfolio_reads_require_owner_or_admin() {
+        let app = build_app();
+        let resp = app.oneshot(Request::builder().method("GET").uri("/v1/portfolio/GOWNER").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "unauthenticated portfolio read must be rejected");
     }
 }

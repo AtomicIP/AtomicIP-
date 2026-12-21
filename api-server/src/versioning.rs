@@ -211,5 +211,23 @@ mod tests {
         assert!(SUPPORTED_VERSIONS.contains(&"1.0.0"));
         assert!(SUPPORTED_VERSIONS.contains(&"1.1.0"));
     }
+
+    #[test]
+    fn unsupported_version_error_is_structured_and_serializable() {
+        let requested = "not-a-version";
+        let body = serde_json::json!({
+            "error": format!("API version '{}' is not supported. Supported versions: {}", requested, SUPPORTED_VERSIONS.join(", ")),
+            "requested_version": requested,
+            "supported_versions": SUPPORTED_VERSIONS,
+            "current_version": CURRENT_VERSION,
+        });
+
+        let encoded = serde_json::to_string(&body).expect("JSON value should serialize");
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).expect("serialized error should parse");
+        assert_eq!(decoded["requested_version"], requested);
+        assert_eq!(decoded["current_version"], CURRENT_VERSION);
+        assert_eq!(decoded["supported_versions"].as_array().unwrap().len(), SUPPORTED_VERSIONS.len());
+        assert!(decoded["error"].as_str().unwrap().contains("not supported"));
+    }
 }
 

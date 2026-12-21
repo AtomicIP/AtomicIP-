@@ -22,7 +22,7 @@
 #                   deployer key, which administers live contracts (#1258)
 ################################################################################
 
-set -e
+set -euo pipefail
 
 # Configuration
 VERBOSE=false
@@ -33,6 +33,10 @@ DRY_RUN=false
 NETWORK="testnet"
 CONFIRM_NETWORK=""
 ALLOW_MAINNET_FRESH=false
+DEPLOY_STATE_FILE=""
+LOG_FILE=""
+CONTRACT_IP_REGISTRY=""
+CONTRACT_ATOMIC_SWAP=""
 
 # Color output
 RED='\033[0;31m'
@@ -42,6 +46,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Logging functions
+# shellcheck disable=SC2154  # LOG_FILE is assigned in parse_args before any logging
 log() {
     echo -e "${BLUE}[$(date +'%Y-%m-%d %H:%M:%S')]${NC} $*" | tee -a "$LOG_FILE"
 }
@@ -63,7 +68,7 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             --network)
-                NETWORK="$2"
+                NETWORK="${2:-}"
                 shift 2
                 ;;
             --fresh)
@@ -132,6 +137,7 @@ print_usage() {
 }
 
 # Helper to run commands with dry-run support
+# shellcheck disable=SC2086  # command string is intentionally word-split into argv
 run_cmd() {
     if [[ "$DRY_RUN" == true ]]; then
         log "[DRY-RUN] $*"
@@ -139,6 +145,7 @@ run_cmd() {
         if [[ "$VERBOSE" == true ]]; then
             log "Running: $*"
         fi
+        # shellcheck disable=SC2294  # callers pass a full command string to execute
         eval "$@"
     fi
 }
@@ -157,7 +164,8 @@ check_prerequisites() {
     done
 
     # Check Stellar CLI version
-    local stellar_version=$(stellar version)
+    local stellar_version
+    stellar_version=$(stellar version)
     log "Stellar CLI version: $stellar_version"
 
     # Check for .env file
@@ -187,6 +195,7 @@ EOF
         exit 1
     fi
 
+    # shellcheck disable=SC1091  # .env is a user-provided runtime file, not tracked
     source .env
     validate_config || exit 1
     log_success "Prerequisites check passed"
@@ -248,12 +257,13 @@ setup_deployer() {
     fi
 
     # Generate or verify deployer key
-    if ! stellar keys ls deployer --network $NETWORK &>/dev/null; then
+    if ! stellar keys ls deployer --network "$NETWORK" &>/dev/null; then
         log "Generating new deployer key..."
         run_cmd "stellar keys generate deployer --network $NETWORK"
     fi
 
-    local deployer_pubkey=$(stellar keys ls deployer --network $NETWORK 2>/dev/null | grep "Public" | awk '{print $NF}')
+    local deployer_pubkey
+    deployer_pubkey=$(stellar keys ls deployer --network "$NETWORK" 2>/dev/null | grep "Public" | awk '{print $NF}')
     log_success "Deployer account: $deployer_pubkey"
 
     # Save to state file
@@ -277,11 +287,10 @@ deploy_ip_registry() {
         log "[DRY-RUN] stellar contract deploy --wasm $wasm_file --source deployer --network $NETWORK"
         CONTRACT_IP_REGISTRY="DRY_RUN_PLACEHOLDER_IP_REGISTRY"
     else
-        CONTRACT_IP_REGISTRY=$(stellar contract deploy \
+        if ! CONTRACT_IP_REGISTRY=$(stellar contract deploy \
             --wasm "$wasm_file" \
             --source deployer \
-            --network "$NETWORK" 2>&1)
-        if [[ $? -ne 0 ]]; then
+            --network "$NETWORK" 2>&1); then
             log_error "IP Registry deployment failed: $CONTRACT_IP_REGISTRY"
             return 1
         fi
@@ -307,11 +316,10 @@ deploy_atomic_swap() {
         log "[DRY-RUN] stellar contract deploy --wasm $wasm_file --source deployer --network $NETWORK"
         CONTRACT_ATOMIC_SWAP="DRY_RUN_PLACEHOLDER_ATOMIC_SWAP"
     else
-        CONTRACT_ATOMIC_SWAP=$(stellar contract deploy \
+        if ! CONTRACT_ATOMIC_SWAP=$(stellar contract deploy \
             --wasm "$wasm_file" \
             --source deployer \
-            --network "$NETWORK" 2>&1)
-        if [[ $? -ne 0 ]]; then
+            --network "$NETWORK" 2>&1); then
             log_error "Atomic Swap deployment failed: $CONTRACT_ATOMIC_SWAP"
             return 1
         fi
@@ -379,14 +387,17 @@ validate_deployment() {
     fi
 
     # Verify IP Registry is callable
-    stellar contract invoke \
+    if stellar contract invoke \
         --id "$CONTRACT_IP_REGISTRY" \
         --source deployer \
         --network "$NETWORK" \
         -- list_ip_by_owner \
         --owner "$(stellar keys address deployer)" \
-        > /dev/null 2>&1 && log_success "IP Registry is accessible" \
-        || log_warning "IP Registry validation call failed (may be expected if no IPs exist)"
+        > /dev/null 2>&1; then
+        log_success "IP Registry is accessible"
+    else
+        log_warning "IP Registry validation call failed (may be expected if no IPs exist)"
+    fi
 
     log_success "Deployment validation passed"
 }
@@ -422,7 +433,7 @@ cleanup() {
             log "Log file saved to: $LOG_FILE"
         fi
     fi
-    exit $exit_code
+    exit "$exit_code"
 }
 
 # Main deployment flow

@@ -284,6 +284,7 @@ mod fuzz_tests {
             owner: valid_address.to_string(),
             commitment_hash: valid_hash.clone(),
             tags: vec![],
+            feature_fingerprints: Vec::new(),
         };
         assert!(RequestValidator::validate_stellar_address(&req.owner, "owner").is_ok());
         assert!(RequestValidator::validate_hex_string(&req.commitment_hash, 32, "commitment_hash").is_ok());
@@ -937,7 +938,8 @@ mod fuzz_tests {
     fn fuzz_handler_invalid_headers() {
         // Header values with control characters / null bytes must be rejected
         // by the same null-byte / length checks the handlers apply.
-        let bad_headers = ["id\0empotency", "\0", "k".repeat(513).as_str()];
+        let oversized = "k".repeat(513);
+        let bad_headers = ["id\0empotency", "\0", oversized.as_str()];
         for value in &bad_headers {
             let has_null = RequestValidator::check_null_bytes(value, "header").is_err();
             let too_long =

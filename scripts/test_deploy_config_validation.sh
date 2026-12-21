@@ -10,7 +10,7 @@
 # Run with: ./scripts/test_deploy_config_validation.sh
 ################################################################################
 
-set -u
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_SCRIPT="$SCRIPT_DIR/deploy.sh"
@@ -30,6 +30,8 @@ fail_count=0
 LOG_FILE=/dev/null
 # shellcheck source=deploy.sh
 source "$DEPLOY_SCRIPT"
+# deploy.sh enables `set -e`; disable it so failed validations are captured
+# as return codes instead of aborting the test run.
 set +e
 
 # Run validate_config with the given assignments in a clean subshell.
