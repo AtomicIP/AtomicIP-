@@ -13,6 +13,10 @@
  *    result and pass it back on the next call.
  *  - Extensions that would exceed the cap are clamped to the remaining
  *    allowance; once none remains the swap is recorded as an error
+ *  - A swap whose expiresAt is at or before now is recorded as an error and is
+ *    not revived (#1449)
+ *  - Only the swap's seller may extend it; a missing or different requester is
+ *    recorded as an error (fail closed, #1450)
  *  - Already EXPIRED swaps are recorded as errors (non-throwing)
  */
 
@@ -68,12 +72,29 @@ function validateExtension(extension, swap) {
   }
 }
 
+function authorizeRequester(swap, requester) {
+  // Fail closed: a missing requester or a requester that is not the seller is rejected.
+  if (requester === undefined || requester === null || swap.seller !== requester) {
+    throw new Error(
+      `Swap ${swap.swapId}: requester is not the seller and cannot extend this swap.`
+    );
+  }
+}
+
 // ── Core logic ────────────────────────────────────────────────────────────────
 
 function extendOne(swap, extensionMs, now) {
   if (!EXTENDABLE_STATES.has(swap.state)) {
     throw new Error(
       `Swap ${swap.swapId}: only PENDING or ACTIVE swaps can be extended (got '${swap.state}').`
+    );
+  }
+
+  const currentExpiry = new Date(swap.expiresAt).getTime();
+  // An expired swap must not be revived by extension, so the base is never moved forward to `now`.
+  if (currentExpiry <= now) {
+    throw new Error(
+      `Swap ${swap.swapId}: already expired at ${swap.expiresAt}; expired swaps cannot be extended.`
     );
   }
 
@@ -86,9 +107,7 @@ function extendOne(swap, extensionMs, now) {
   }
 
   const applied = Math.min(extensionMs, remaining);
-  const currentExpiry = new Date(swap.expiresAt).getTime();
-  const baseTime = Math.max(currentExpiry, now);
-  const newExpiryMs = baseTime + applied;
+  const newExpiryMs = currentExpiry + applied;
   const newExpiresAt = new Date(newExpiryMs).toISOString();
 
   return {
@@ -111,10 +130,10 @@ function extendOne(swap, extensionMs, now) {
  *
  * @param {Array<SwapEntry>} swaps
  * @param {Array<number>|number} extensions  - per-swap extensionMs OR single value applied to all
- * @param {{ now?: number }} [options]
+ * @param {{ now?: number, requester?: string }} [options]  - requester is the caller's identity; must match each swap's seller
  * @returns {BatchExpiryResult}
  *
- * @typedef {{ swapId: string, expiresAt: string, state: string, totalExtensionMs?: number }} SwapEntry
+ * @typedef {{ swapId: string, seller: string, expiresAt: string, state: string, totalExtensionMs?: number }} SwapEntry
  *
  * @typedef {Object} BatchExpiryResult
  * @property {number} batchSize
@@ -136,6 +155,7 @@ function extendBatchExpiry(swaps, extensions, options = {}) {
   }
 
   const now = options.now ?? Date.now();
+  const requester = options.requester;
 
   const extensionArr =
     typeof extensions === 'number'
@@ -155,6 +175,7 @@ function extendBatchExpiry(swaps, extensions, options = {}) {
     try {
       validateSwap(swaps[i], i);
       validateExtension(extensionArr[i], swaps[i]);
+      authorizeRequester(swaps[i], requester);
       results.push(extendOne(swaps[i], extensionArr[i], now));
     } catch (err) {
       errors.push({
