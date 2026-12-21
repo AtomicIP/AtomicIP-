@@ -98,6 +98,15 @@ mod per_ip_auth_tests;
 #[cfg(test)]
 mod admin_handover_tests;
 
+#[cfg(test)]
+mod licensee_index_tests;
+
+#[cfg(test)]
+mod archive_unarchive_tests;
+
+#[cfg(test)]
+mod snapshot_cooldown_tests;
+
 // #1367 / #1368 / #1369 / #1370: arbitration voting, finalization and stake ownership
 #[cfg(test)]
 mod arbitration_stake_tests;
@@ -234,6 +243,10 @@ pub enum ContractError {
     InvalidShareTotal = 77,
     /// The commitment has been archived and can no longer be revealed.
     CommitmentArchived = 68,
+    /// #1513: The archive was applied by admin policy and the owner cannot lift it.
+    ArchivePolicyLocked = 88,
+    /// #1514: A snapshot was taken fewer ledgers ago than the configured cooldown.
+    SnapshotCooldownActive = 89,
     /// Write-once notarization: the IP already has a notary signature.
     AlreadyNotarized = 60,
     /// #1150: Access level must be 1, 2 or 3.
@@ -285,6 +298,11 @@ pub const MAX_CHALLENGE_TTL_SECONDS: u64 = 7 * 86_400;
 /// Issue #1386: Maximum number of distinct licensees a single IP can hold.
 /// Bounds the size of the `IpLicenses(ip_id)` vector loaded on every read.
 pub const MAX_LICENSEES_PER_IP: u32 = 100;
+
+/// #1514: Default number of ledgers `take_commitment_snapshot` must wait after
+/// the previous snapshot (about one day at roughly 5 seconds per ledger).
+/// `set_snapshot_cooldown` overrides it; 0 disables the cooldown.
+pub const DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS: u32 = 17_280;
 
 /// Issue #1383: Period, in seconds, that `batch_renew_ip` adds to an IP's
 /// `expiry_timestamp` (365 days).
@@ -532,6 +550,17 @@ pub enum DataKey {
     // Issue #1105: Encrypted metadata key management and field-level records
     MetadataKey(u32),             // maps key_id -> MetadataKeyRecord
     ActiveMetadataKey,            // the key_id used for new encrypted metadata writes
+    /// #1512: Reverse index — licensee address -> Vec<u64> of IP IDs on which
+    /// that address currently holds a license.
+    LicenseeIps(Address),
+    /// #1513: Set when an archive was applied by `archive_by_policy`. Such an
+    /// archive cannot be reversed by `unarchive_commitment`.
+    ArchivedByPolicy(u64),
+    /// #1514: Admin-set minimum number of ledgers between two snapshots.
+    /// Absent means `DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS`.
+    SnapshotCooldownLedgers,
+    /// #1514: Ledger sequence at which the most recent snapshot was taken.
+    LastSnapshotLedger,
 }
 
 // ── Upgrade Compatibility Manifest (#791) ───────────────────────────────────
@@ -573,7 +602,7 @@ pub struct PendingUpgrade {
 /// Names of every function exported by the currently deployed contract.
 /// Used as the compatibility baseline in `validate_upgrade`.
 const CURRENT_FUNCTIONS: &[&str] = &[
-    "add_co_owner", "add_threshold_signature", "assign_ip_to_category", "batch_commit_ip",
+    "add_co_owner", "add_threshold_signature", "archive_by_policy", "assign_ip_to_category", "batch_commit_ip",
     "batch_commit_ip_anonymous", "batch_delegate_commitment", "batch_escrow_commitments", "batch_renew_ip",
     "batch_stake_commitments", "batch_update_reputation", "batch_verify_commitments", "cancel_batch_escrow",
     "check_expiration_warning", "check_ip_access", "cleanup_expired_ips", "commit_ip",
@@ -586,7 +615,7 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "get_ip_notary_signature", "get_ip_strength", "get_ip_suggested_price", "get_ip_version_chain",
     "get_pending_upgrade", "get_upgrade_timelock", "get_notary_key_at", "get_notary_key_history",
     "get_linked_commitments",
-    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_ownership_challenge",
+    "get_ip_versions", "get_key_rotation_history", "get_licenses", "get_licenses_for_licensee", "get_ownership_challenge", "get_snapshot_cooldown",
     "get_partial_disclosure", "get_pow_difficulty", "get_renewal_count", "get_reputation",
     "get_stake", "get_threshold_config", "get_threshold_signatures", "grant_ip_access",
     "grant_license", "initialize", "initiate_dispute", "is_delegate",
@@ -595,11 +624,11 @@ const CURRENT_FUNCTIONS: &[&str] = &[
     "notarize_ip_timestamp", "open_arbitration", "register_category_path", "release_batch_escrow",
     "remove_co_owner", "renew_ip", "renew_ip_commitment", "require_threshold_signatures",
     "resolve_dispute", "respond_to_ownership_challenge", "reveal_and_verify_commitments", "reveal_partial",
-    "revoke_delegation", "revoke_ip", "revoke_ip_access", "revoke_license",
+    "revoke_delegation", "revoke_ip", "revoke_ip_access", "revoke_license", "set_snapshot_cooldown",
     "rotate_commitment_key", "set_batch_metadata", "set_commitment_compression",
     "set_ip_expiry", "set_ip_suggested_price", "set_notary_public_key", "slash_stake",
     "stake_commitment", "submit_dispute_evidence", "transfer_ip", "transfer_ip_ownership",
-    "unstake", "update_reputation", "upgrade", "validate_category",
+    "unarchive_commitment", "unstake", "update_reputation", "upgrade", "validate_category",
     "cancel_upgrade", "propose_upgrade", "set_upgrade_timelock",
     "propose_admin", "accept_admin", "cancel_admin_proposal", "get_pending_admin",
     "validate_upgrade", "verify_batch_proof", "verify_commitment", "verify_commitment_integrity",
@@ -3691,6 +3720,81 @@ impl IpRegistry {
             .unwrap_or(false)
     }
 
+    /// #1513: Reverse an owner archive so the commitment is active again.
+    /// Owner-only. A no-op if the commitment is not archived.
+    ///
+    /// # Panics
+    ///
+    /// * `ArchivePolicyLocked` if the archive was applied by `archive_by_policy`.
+    pub fn unarchive_commitment(env: Env, ip_id: u64) {
+        let record = require_ip_exists(&env, ip_id);
+        record.owner.require_auth();
+
+        let archived: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Archived(ip_id))
+            .unwrap_or(false);
+        if !archived {
+            return;
+        }
+
+        let by_policy: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArchivedByPolicy(ip_id))
+            .unwrap_or(false);
+        if by_policy {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::ArchivePolicyLocked as u32,
+            ));
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Archived(ip_id));
+        Self::append_audit_entry(
+            &env,
+            ip_id,
+            symbol_short!("unarchive"),
+            record.owner.clone(),
+        );
+        env.events()
+            .publish((symbol_short!("unarchive"),), (ip_id, record.owner));
+    }
+
+    /// #1513: Archive a commitment under admin policy. Admin-only.
+    ///
+    /// Works like `archive_commitment`, and also marks the archive as applied
+    /// by policy so the owner cannot reverse it with `unarchive_commitment`.
+    /// Applies even when the owner has already archived the commitment.
+    pub fn archive_by_policy(env: Env, ip_id: u64) {
+        let admin = Self::require_admin(&env);
+        admin.require_auth();
+        require_ip_exists(&env, ip_id);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Archived(ip_id), &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Archived(ip_id), LEDGER_BUMP, LEDGER_BUMP);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ArchivedByPolicy(ip_id), &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::ArchivedByPolicy(ip_id), LEDGER_BUMP, LEDGER_BUMP);
+        Self::append_audit_entry(
+            &env,
+            ip_id,
+            symbol_short!("arch_pol"),
+            admin.clone(),
+        );
+        env.events()
+            .publish((symbol_short!("arch_pol"),), (ip_id, admin));
+    }
+
     /// Retrieve the publicly disclosed partial hash for an IP, if any.
     ///
     /// Returns `Some(partial_hash)` if `reveal_partial` was successfully called,
@@ -3792,6 +3896,7 @@ impl IpRegistry {
                     ContractError::LicenseeCapReached as u32,
                 ));
             }
+            validation::add_licensee_index(&env, &licensee, ip_id);
             licenses.push_back(LicenseEntry {
                 licensee,
                 terms_hash,
@@ -3827,6 +3932,7 @@ impl IpRegistry {
 
         if let Some(pos) = licenses.iter().position(|e| e.licensee == licensee) {
             licenses.remove(pos as u32);
+            validation::remove_licensee_index(&env, &licensee, ip_id);
             Self::append_audit_entry(
                 &env,
                 ip_id,
@@ -3856,6 +3962,39 @@ impl IpRegistry {
             .persistent()
             .get(&DataKey::IpLicenses(ip_id))
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// #1512: Reverse lookup — the IP IDs on which `licensee` currently holds a
+    /// license. Paged: skips `offset` entries and returns at most `limit` IDs,
+    /// capped at 64 per call (`limit` of 0 or above 64 both mean 64).
+    pub fn get_licenses_for_licensee(
+        env: Env,
+        licensee: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<u64> {
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LicenseeIps(licensee))
+            .unwrap_or(Vec::new(&env));
+
+        let max_per_page: u32 = 64;
+        let effective_limit = if limit == 0 || limit > max_per_page {
+            max_per_page
+        } else {
+            limit
+        };
+
+        let total = ids.len();
+        let start = offset.min(total);
+        let end = (start + effective_limit).min(total);
+
+        let mut page: Vec<u64> = Vec::new(&env);
+        for i in start..end {
+            page.push_back(ids.get(i).unwrap());
+        }
+        page
     }
 
     /// Set or update the suggested price for an IP. Owner-only. Pass 0 to clear.
@@ -8907,6 +9046,38 @@ impl IpRegistry {
             .unwrap_or(soroban_sdk::Vec::new(&env))
     }
 
+    // ── Issue #1514: Snapshot cooldown ────────────────────────────────────────
+
+    /// #1514: Set the minimum number of ledgers that must pass between two
+    /// `take_commitment_snapshot` calls. Admin-only. `0` disables the cooldown.
+    pub fn set_snapshot_cooldown(env: Env, ledgers: u32) {
+        Self::require_admin(&env).require_auth();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SnapshotCooldownLedgers, &ledgers);
+        env.storage().persistent().extend_ttl(
+            &DataKey::SnapshotCooldownLedgers,
+            LEDGER_BUMP,
+            LEDGER_BUMP,
+        );
+
+        env.events()
+            .publish((symbol_short!("snap_cd"),), ledgers);
+    }
+
+    /// #1514: Current snapshot cooldown in ledgers (the default if never set).
+    pub fn get_snapshot_cooldown(env: Env) -> u32 {
+        Self::snapshot_cooldown_ledgers(&env)
+    }
+
+    fn snapshot_cooldown_ledgers(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SnapshotCooldownLedgers)
+            .unwrap_or(DEFAULT_SNAPSHOT_COOLDOWN_LEDGERS)
+    }
+
     // ── Issue #1071: Commitment Proof of Non-Existence ────────────────────────
 
     /// Take an accumulated Merkle snapshot of every commitment hash registered so far.
@@ -8919,6 +9090,21 @@ impl IpRegistry {
     ///
     /// The snapshot ID assigned to this snapshot.
     pub fn take_commitment_snapshot(env: Env) -> u64 {
+        // #1514: rate-limit snapshots so anyone cannot grow storage without bound.
+        let now_ledger = env.ledger().sequence();
+        let cooldown = Self::snapshot_cooldown_ledgers(&env);
+        if let Some(last) = env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::LastSnapshotLedger)
+        {
+            if now_ledger.saturating_sub(last) < cooldown {
+                env.panic_with_error(Error::from_contract_error(
+                    ContractError::SnapshotCooldownActive as u32,
+                ));
+            }
+        }
+
         let snapshot_id: u64 = env
             .storage()
             .persistent()
@@ -8974,6 +9160,13 @@ impl IpRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::NextSnapshotId, LEDGER_BUMP, LEDGER_BUMP);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::LastSnapshotLedger, &now_ledger);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::LastSnapshotLedger, LEDGER_BUMP, LEDGER_BUMP);
 
         env.events().publish(
             (symbol_short!("snap_new"), snapshot_id),
