@@ -366,4 +366,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cors_header_writer_does_not_panic_on_invalid_origin() {
+        let mut headers = axum::http::HeaderMap::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_cors_headers(&mut headers, "https://example.com\nInjected: value");
+        }));
+        assert!(result.is_ok());
+        assert!(headers
+            .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
 }

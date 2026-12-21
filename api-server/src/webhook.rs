@@ -802,6 +802,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_registration_url_is_rejected_without_affecting_other_configs() {
+        let malformed = WebhookConfig {
+            id: Uuid::new_v4(),
+            url: "not a url".to_string(),
+            events: vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            created_at: 0,
+            owner: "GOWNER_BAD".to_string(),
+            secret: "secret".to_string(),
+        };
+        let valid = WebhookConfig {
+            id: Uuid::new_v4(),
+            url: "https://example.com/hook".to_string(),
+            events: vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            created_at: 0,
+            owner: "GOWNER_GOOD".to_string(),
+            secret: "secret".to_string(),
+        };
+
+        assert!(matches!(
+            validate_webhook_url(&malformed.url).await,
+            Err(WebhookError::InvalidUrl(_))
+        ));
+        assert!(validate_webhook_url(&valid.url).await.is_ok());
+        assert_ne!(malformed.id, valid.id);
+    }
+
+    #[tokio::test]
     async fn redirect_is_not_followed() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

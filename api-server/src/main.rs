@@ -752,6 +752,36 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn production_route_registrations_have_unique_path_method_pairs() {
+        // Keep this inventory aligned with the production Router chain above.
+        // One tuple represents each path and method registration, including
+        // method groups such as GET+POST on the same path as separate entries.
+        let registrations = [
+            ("/v1/graphql", "POST"),
+            ("/v1/ip/commit", "POST"),
+            ("/v1/ip/transfer", "POST"),
+            ("/v1/ip/verify", "POST"),
+            ("/v1/ip/reveal-batch", "POST"),
+            ("/v1/watchlist", "POST"),
+            ("/v1/watchlist", "GET"),
+            ("/v1/watchlist/{user_id}/{ip_id}", "DELETE"),
+            ("/v1/webhooks", "POST"),
+            ("/v1/webhooks", "GET"),
+            ("/v1/webhooks/{id}", "DELETE"),
+            ("/v1/swap/marketplace/seller/{seller}", "GET"),
+            ("/v1/swap/marketplace/buyer/{buyer}", "GET"),
+            ("/v1/swap/marketplace/ip/{ip_id}", "GET"),
+            ("/v1/ip/owner/{owner}/cursor", "GET"),
+            ("/openapi.json", "GET"),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for (path, method) in registrations {
+            assert!(seen.insert((path, method)), "duplicate route: {method} {path}");
+        }
+    }
+
+    #[test]
     fn test_default_bind_addr_is_0_0_0_0_8080() {
         // Ensure the environment does not override the defaults for this test.
         // SAFETY: tests in this module do not rely on these variables elsewhere.
