@@ -25,7 +25,7 @@ function bulkProcessSwaps(swaps, executor, options = {}) {
     throw new TypeError("executor must be a function.");
   }
 
-  const maxConcurrency = options.maxConcurrency ?? swaps.length || 1;
+  const maxConcurrency = (options.maxConcurrency ?? swaps.length) || 1;
   const results = [];
   const errors = [];
 
@@ -33,10 +33,28 @@ function bulkProcessSwaps(swaps, executor, options = {}) {
     const swap = swaps[index];
     try {
       validateSwapOperation(swap, index);
+    } catch (error) {
+      errors.push({
+        index,
+        swapId: swap?.swapId ?? null,
+        status: "failed",
+        error: error.message,
+        errorCode: "ERR_INVALID_SWAP_OPERATION",
+      });
+      continue;
+    }
+
+    try {
       const result = executor(swap, index);
       results.push({ index, swapId: swap.swapId, status: "success", result });
     } catch (error) {
-      errors.push({ index, swapId: swap?.swapId ?? null, status: "failed", error: error.message });
+      errors.push({
+        index,
+        swapId: swap?.swapId ?? null,
+        status: "failed",
+        error: error.message,
+        errorCode: "ERR_SWAP_EXECUTION",
+      });
     }
   }
 
