@@ -114,30 +114,51 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!beneficiaryId) throw new TypeError("beneficiaryId is required.");
 
+  // maxAmount is a cumulative cap on the total settled in this call. An entry
+  // that would exceed the remaining budget is skipped, not treated as the end
+  // of the ledger, so smaller later entries can still be settled (#1455).
   const maxAmount = options.maxAmount ?? Infinity;
+  let remaining = maxAmount;
   const paid = [];
 
   for (const entry of ledger) {
     if (entry.beneficiaryId !== beneficiaryId) continue;
     if (entry.status !== "PENDING") continue;
-    if (Number.isFinite(maxAmount) && entry.amount > maxAmount) break;
+    if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
     entry.paidAt = new Date().toISOString();
     paid.push(entry);
+    remaining -= entry.amount;
   }
 
   return { paid, totalPaid: paid.reduce((s, e) => s + e.amount, 0) };
 }
 
+/**
+ * Appends PENDING ledger entries for each distribution.
+ *
+ * Idempotent on (swapId, assetId): if a distribution has already been recorded
+ * (in this ledger, or earlier in the same call), it is skipped. A retried batch
+ * therefore does not create duplicate entries that could be paid twice (#1456).
+ *
+ * @returns {object[]} only the entries created by this call
+ */
 function recordBatchToLedger(ledger, distributions) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!Array.isArray(distributions)) throw new TypeError("distributions must be an array.");
+
+  const recordKey = (swapId, assetId) => `${swapId}\u0000${assetId}`;
+  const recorded = new Set(ledger.map((e) => recordKey(e.swapId, e.assetId)));
 
   const createdAt = new Date().toISOString();
   const entries = [];
 
   for (const dist of distributions) {
+    const key = recordKey(dist.swapId, dist.assetId);
+    if (recorded.has(key)) continue;
+    recorded.add(key);
+
     for (let i = 0; i < dist.payouts.length; i++) {
       const p = dist.payouts[i];
       const entry = {

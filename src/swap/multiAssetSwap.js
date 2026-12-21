@@ -1,5 +1,16 @@
 const MAX_ASSETS_PER_SWAP = 50;
 
+// Settlement tokens accepted for multi-asset swaps. Mirrors the `SupportedToken`
+// enum in contracts/atomic_swap/src/multi_currency.rs (Custom is excluded because
+// it is an arbitrary contract address, not a named asset).
+const SUPPORTED_TOKENS = Object.freeze(['XLM', 'USDC', 'EURC']);
+
+// Documented bounds on totalPrice relative to the bundle value (#1457).
+// A total below MIN_TOTAL_RATIO × bundle is a discount of more than 50%; a total
+// above MAX_TOTAL_RATIO × bundle is a surcharge of more than 10%. Both are rejected.
+const MIN_TOTAL_RATIO = 0.5;
+const MAX_TOTAL_RATIO = 1.1;
+
 function validateAssetBundle(assets) {
   if (!Array.isArray(assets) || assets.length === 0)
   {throw new TypeError('assets must be a non-empty array.');}
@@ -37,6 +48,20 @@ function createMultiAssetSwap(request) {
       (typeof request.totalPrice !== 'number' || request.totalPrice <= 0))
   {throw new RangeError('totalPrice must be positive.');}
 
+  if (request.totalPrice !== null && request.totalPrice !== undefined &&
+      (request.totalPrice < calculatedValue * MIN_TOTAL_RATIO ||
+       request.totalPrice > calculatedValue * MAX_TOTAL_RATIO))
+  {throw new RangeError(
+    `totalPrice must be between ${MIN_TOTAL_RATIO} and ${MAX_TOTAL_RATIO} times the bundle value (${calculatedValue}).`
+  );}
+
+  let token = null;
+  if (request.token !== null && request.token !== undefined) {
+    if (!SUPPORTED_TOKENS.includes(request.token))
+    {throw new TypeError(`token must be one of: ${SUPPORTED_TOKENS.join(', ')}.`);}
+    token = request.token;
+  }
+
   const totalPrice = request.totalPrice ?? calculatedValue;
   return {
     swapId: request.swapId,
@@ -46,8 +71,10 @@ function createMultiAssetSwap(request) {
     assetCount: request.assets.length,
     bundleValue: calculatedValue,
     totalPrice,
-    discount: calculatedValue - totalPrice,
-    token: request.token ?? null,
+    // discount and surcharge are both non-negative so a surcharge is never read as a discount.
+    discount: Math.max(0, calculatedValue - totalPrice),
+    surcharge: Math.max(0, totalPrice - calculatedValue),
+    token,
     status: 'PENDING',
     createdAt: request.createdAt ?? new Date().toISOString()
   };
@@ -66,6 +93,9 @@ function getAssetAllocation(swap) {
 
 module.exports = {
   MAX_ASSETS_PER_SWAP,
+  SUPPORTED_TOKENS,
+  MIN_TOTAL_RATIO,
+  MAX_TOTAL_RATIO,
   validateAssetBundle,
   calculateBundleValue,
   createMultiAssetSwap,
