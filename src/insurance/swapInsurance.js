@@ -184,6 +184,7 @@ function issuePolicy(req) {
     swapId,
     buyerId,
     policyType,
+    swapValue,
     premium,
     riskFactor,
     coverageAmount,
@@ -304,6 +305,19 @@ const DISPUTE_RESOLVED_STATE = "RESOLVED";
 const MANUAL_REVIEW_THRESHOLD = 50_000;
 
 /**
+ * Swap IDs may arrive as strings (on-chain, JSON) or numbers (internal
+ * registries). Normalise to a string so the two sides always compare equal.
+ */
+function normaliseSwapId(swapId) {
+  return swapId === undefined || swapId === null ? swapId : String(swapId);
+}
+
+/** True when a resolution amount is missing (null or undefined). */
+function isUnknownAmount(amount) {
+  return amount === undefined || amount === null;
+}
+
+/**
  * Determine whether a resolved swap dispute should trigger an automatic
  * insurance payout for the insured buyer, and if so, file (and adjudicate)
  * the resulting claim against the policy.
@@ -325,7 +339,7 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
   if (!policy || policy.status !== "ACTIVE")
     return { triggered: false, reason: "Policy is not active." };
 
-  if (!disputeResolution || disputeResolution.swapId !== policy.swapId)
+  if (!disputeResolution || normaliseSwapId(disputeResolution.swapId) !== normaliseSwapId(policy.swapId))
     return { triggered: false, reason: "Dispute resolution does not concern this policy's swap." };
 
   if (disputeResolution.newState !== DISPUTE_RESOLVED_STATE)
@@ -334,10 +348,34 @@ function evaluateDisputePayout(policy, disputeResolution, options = {}) {
       reason: `Dispute is '${disputeResolution.newState}', not finally resolved.`,
     };
 
-  const initiatorAmount    = disputeResolution.initiatorAmount    ?? 0;
-  const counterpartyAmount = disputeResolution.counterpartyAmount ?? 0;
-  const totalAmount        = initiatorAmount + counterpartyAmount;
-  const shortfall          = +(totalAmount - initiatorAmount).toFixed(8);
+  const { initiatorAmount, counterpartyAmount, resolutionType } = disputeResolution;
+  let shortfall;
+
+  const initiatorUnknown = isUnknownAmount(initiatorAmount);
+  const counterpartyUnknown = isUnknownAmount(counterpartyAmount);
+
+  if (initiatorUnknown && counterpartyUnknown && resolutionType === 'RELEASE') {
+    // RELEASE: the buyer recovers nothing, so the whole swap value is the shortfall.
+    if (typeof policy.swapValue !== 'number' || !(policy.swapValue > 0)) {
+      return {
+        triggered: false,
+        reason: 'Policy does not record its swap value; cannot size the RELEASE shortfall.'
+      };
+    }
+    shortfall = +policy.swapValue.toFixed(8);
+  } else if (initiatorUnknown || counterpartyUnknown) {
+    // REFUND always leaves the buyer whole, so unknown amounts do not change that.
+    // Any other ruling with an unknown amount is incomplete: never treat it as zero.
+    if (resolutionType !== 'REFUND') {
+      return {
+        triggered: false,
+        reason: 'Dispute resolution amounts are incomplete; cannot determine the shortfall.'
+      };
+    }
+    shortfall = 0;
+  } else {
+    shortfall = +Number(counterpartyAmount).toFixed(8);
+  }
 
   if (shortfall <= 0)
     return { triggered: false, reason: "Buyer received full recovery from dispute resolution; no payout needed." };
@@ -386,14 +424,15 @@ function processDisputeResolutions(policies, disputeResolutions, options = {}) {
   if (!Array.isArray(policies)) throw new TypeError("policies must be an array.");
   if (!Array.isArray(disputeResolutions)) throw new TypeError("disputeResolutions must be an array.");
 
-  const policyBySwapId = new Map(policies.map((p) => [p.swapId, p]));
+  const policyBySwapId = new Map(policies.map((p) => [normaliseSwapId(p.swapId), p]));
 
   return disputeResolutions.map((resolution) => {
-    const policy = policyBySwapId.get(resolution.swapId);
+    const swapId = normaliseSwapId(resolution.swapId);
+    const policy = policyBySwapId.get(swapId);
     if (!policy)
-      return { swapId: resolution.swapId, triggered: false, reason: "No insurance policy found for this swap." };
+      return { swapId, triggered: false, reason: "No insurance policy found for this swap." };
 
-    return { swapId: resolution.swapId, ...evaluateDisputePayout(policy, resolution, options) };
+    return { swapId, ...evaluateDisputePayout(policy, resolution, options) };
   });
 }
 
