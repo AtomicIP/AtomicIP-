@@ -46,13 +46,15 @@ class BatchStatusTracker {
    * @param {number} [options.maxBatches] Retention limit. When a new batch would
    *   exceed it, the oldest terminal batches are evicted. Active batches are never
    *   evicted.
+   * @param {() => number} [options.now] Injectable clock returning epoch ms.
    */
-  constructor({ maxBatches = DEFAULT_MAX_BATCHES } = {}) {
+  constructor({ maxBatches = DEFAULT_MAX_BATCHES, now = Date.now } = {}) {
     if (!Number.isInteger(maxBatches) || maxBatches < 1) {
       throw new RangeError('maxBatches must be a positive integer.');
     }
     this.maxBatches = maxBatches;
     this.batches = new Map();
+    this.now = now; // injectable clock: returns epoch ms
   }
 
   create(batchId, operationIds) {
@@ -82,8 +84,8 @@ class BatchStatusTracker {
       failed: 0,
       cancelled: 0,
       operations: operationIds.map((id) => ({ id, state: 'QUEUED' })),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: new Date(this.now()).toISOString(),
+      updatedAt: new Date(this.now()).toISOString()
     };
     this.batches.set(batchId, status);
     return this.getStatus(batchId);
@@ -137,7 +139,7 @@ class BatchStatusTracker {
             ? 'CANCELLED'
             : 'COMPLETED';
     }
-    batch.updatedAt = new Date().toISOString();
+    batch.updatedAt = new Date(this.now()).toISOString();
     return this.getStatus(batchId);
   }
 

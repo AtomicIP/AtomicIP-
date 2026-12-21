@@ -118,7 +118,7 @@ function validateResolution(resolution, dispute) {
 
 // ── Resolution logic ──────────────────────────────────────────────────────────
 
-function resolveOne(dispute, resolution) {
+function resolveOne(dispute, resolution, resolvedAt) {
   const { type, reason = "" } = resolution;
 
   switch (type) {
@@ -131,7 +131,7 @@ function resolveOne(dispute, resolution) {
         initiatorAmount:  dispute.amount,
         counterpartyAmount: 0,
         reason,
-        resolvedAt:       new Date().toISOString(),
+        resolvedAt:       resolvedAt,
       };
 
     case RESOLUTION_TYPES.RELEASE:
@@ -143,7 +143,7 @@ function resolveOne(dispute, resolution) {
         initiatorAmount:    0,
         counterpartyAmount: dispute.amount,
         reason,
-        resolvedAt:         new Date().toISOString(),
+        resolvedAt:         resolvedAt,
       };
 
     case RESOLUTION_TYPES.SPLIT: {
@@ -160,7 +160,7 @@ function resolveOne(dispute, resolution) {
         initiatorAmount:    initiatorShare,
         counterpartyAmount: counterpartyShare,
         reason,
-        resolvedAt:         new Date().toISOString(),
+        resolvedAt:         resolvedAt,
       };
     }
 
@@ -181,7 +181,7 @@ function resolveOne(dispute, resolution) {
         initiatorAmount:    participantAmounts[dispute.initiator] ?? 0,
         counterpartyAmount: participantAmounts[dispute.counterparty] ?? 0,
         reason,
-        resolvedAt:         new Date().toISOString(),
+        resolvedAt:         resolvedAt,
       };
     }
 
@@ -194,7 +194,7 @@ function resolveOne(dispute, resolution) {
         initiatorAmount:  null,
         counterpartyAmount: null,
         reason,
-        resolvedAt:       new Date().toISOString(),
+        resolvedAt:       resolvedAt,
       };
 
     default:
@@ -226,7 +226,7 @@ function resolveOne(dispute, resolution) {
  * @property {Array}  results
  * @property {Array}  errors
  */
-function resolveBatchDisputes(disputes, resolutions) {
+function resolveBatchDisputes(disputes, resolutions, options = {}) {
   if (!Array.isArray(disputes) || disputes.length === 0)
     throw new TypeError("disputes must be a non-empty array.");
   if (!Array.isArray(resolutions) || resolutions.length !== disputes.length)
@@ -237,11 +237,14 @@ function resolveBatchDisputes(disputes, resolutions) {
   const results = [];
   const errors  = [];
 
+  // One timestamp for the whole batch, from the injectable clock (options.now, epoch ms).
+  const resolvedAt = new Date(options.now ?? Date.now()).toISOString();
+
   for (let i = 0; i < disputes.length; i++) {
     try {
       validateDispute(disputes[i], i);
       validateResolution(resolutions[i], disputes[i]);
-      results.push(resolveOne(disputes[i], resolutions[i]));
+      results.push(resolveOne(disputes[i], resolutions[i], resolvedAt));
     } catch (err) {
       errors.push({ index: i, swapId: disputes[i]?.swapId ?? null, error: err.message });
     }
