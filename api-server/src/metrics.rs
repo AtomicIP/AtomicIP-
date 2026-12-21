@@ -81,18 +81,13 @@ pub fn set_open_connections_for(protocol: &'static str, count: u64) {
     gauge!("open_connections", "protocol" => protocol).set(count as f64);
 }
 
-/// Initialize the Prometheus metrics recorder and JSON logging subscriber.
+/// Initialize the Prometheus metrics recorder.
+///
+/// The `tracing` subscriber is installed by [`crate::otel::init_tracer`];
+/// installing a second one panics at startup.
 pub fn init() {
     // Ensure the lazy static is initialized
     let _ = &*PROMETHEUS_HANDLE;
-
-    // Initialize JSON subscriber
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
-        .with_current_span(false)
-        .with_target(false)
-        .init();
 }
 
 /// Middleware that records structured logs and Prometheus metrics for every request.

@@ -15,7 +15,7 @@ playbooks and a DR testing schedule.
 | Contract admin / upgrade keys | HSM / offline vault | Admin authority | **T0** |
 | API server (`api-server`) | Stateless (container image) | None (rebuildable) | T1 |
 | Soroban RPC provider | External / self-hosted node | Ledger view | T1 |
-| Redis (`REDIS_URL`) | Redis | Cache, rate limits, dedup keys, GraphQL pub/sub | T2 |
+| Redis (`REDIS_URL`) | Redis | Cache, rate limits, dedup keys, GraphQL pub/sub, webhooks, collections | T2 |
 | Database (`DATABASE_URL`) | Postgres | Off-chain indexes, webhooks, sessions | T1 |
 | Audit log (`AUDIT_LOG_PATH`, HMAC via `AUDIT_HMAC_KEY`) | File / object storage | Admin audit trail | T1 |
 | Secrets (JWT, signing, HMAC, webhook keys) | Secret manager | Credentials | T0 |
@@ -37,7 +37,7 @@ playbooks and a DR testing schedule.
 | T1 | Soroban RPC provider outage | **15 min** (failover) | 0 |
 | T1 | Database loss | **2 h** | **5 min** (WAL/PITR) |
 | T1 | Audit log loss | 4 h | **15 min** |
-| T2 | Redis loss | **15 min** | Accept full loss (cache) |
+| T2 | Redis loss | **15 min** | Accept cache loss; webhooks and collections since the last persisted write |
 | T2 | Monitoring loss | 8 h | 24 h metrics |
 
 Service-level objective: 99.9% monthly availability of the read API, and 99.5% of
@@ -55,7 +55,7 @@ write endpoints (these depend on RPC).
 | Contract admin keys | Shamir split (3-of-5) paper/HSM backups | On creation/rotation | Permanent | 5 geographically separated custodians |
 | Contract WASM + deploy config | Git tags + release artifacts | Every release | Permanent | GitHub releases + object storage |
 | Contract IDs / network config | `IP_REGISTRY_CONTRACT`, deploy output | Every deploy | Permanent | Git (`deploy` output) + secret manager |
-| Redis | RDB snapshot (optional) | Hourly | 24 h | Same region |
+| Redis | AOF or RDB persistence (required for webhooks and collections) | Hourly | 24 h | Same region |
 | Grafana/Prometheus config | Git (`monitoring/`) | Every change | Permanent | Git |
 
 Every backup job emits `backup_last_success_timestamp_seconds{asset=...}`.
@@ -85,12 +85,25 @@ Backups are restore-tested daily and weekly off-cluster; see
    write freeze.
 7. Record the actual RTO/RPO in the incident report.
 
+### API server durable state (webhooks and collections)
+
+Webhook registrations (including their signing secrets), swap parties, and IP
+collections with their shares are **not** a cache. With `REDIS_URL` set they are stored in Redis under
+`atomicip:store:*`, so that instance needs AOF or RDB persistence, a
+`noeviction` memory policy, and access controls suited to secrets. Losing it
+drops every subscription and collection. Without `REDIS_URL` they are written to
+`DATA_STORE_DIR` (default `./data`), which must be a persistent volume and only
+supports a single instance. Deployments with a read-only root filesystem or
+more than one replica must set `REDIS_URL`.
+
 ### 3.3 Restore: Redis
 
-Redis holds only rebuildable state. Provision a new instance, update `REDIS_URL`,
+Apart from the durable state above, which must be restored from the Redis
+persistence file, Redis holds only rebuildable state. Restore or provision a new instance, update `REDIS_URL`,
 and restart the API server. The server falls back to in-process caches and
 single-instance GraphQL subscriptions when Redis is unreachable. Expect a cold
-cache and reset rate-limit windows. No reconciliation is needed.
+cache and reset rate-limit windows. A new, empty instance starts with no
+webhooks or collections.
 
 ### 3.4 Restore: API server
 

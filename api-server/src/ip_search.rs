@@ -439,6 +439,7 @@ mod tests {
             commitment_hash: format!("hash-{ip_id}"),
             timestamp,
             revoked: false,
+            feature_fingerprints: Vec::new(),
         }
     }
 
