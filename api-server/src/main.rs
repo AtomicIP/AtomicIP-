@@ -691,9 +691,11 @@ fn build_app() -> Router {
         .route("/v1/valuation/{commitment_id}", get(valuation::get_valuation))
         .route("/v1/transfers", post(transfers::create_transfer).layer(signed.clone()))
         .route("/v1/transfers/{id}", get(transfers::get_transfer))
-        .route("/v1/transfers/{id}/validate", post(transfers::validate_transfer))
-        .route("/v1/transfers/{id}/escrow", post(transfers::fund_transfer_escrow))
-        .route("/v1/transfers/{id}/cancel", post(transfers::cancel_transfer))
+        // #1525: state-changing transfer routes require a verified signature; the
+        // handlers then check the signer is the transfer's seller or buyer.
+        .route("/v1/transfers/{id}/validate", post(transfers::validate_transfer).layer(signed.clone()))
+        .route("/v1/transfers/{id}/escrow", post(transfers::fund_transfer_escrow).layer(signed.clone()))
+        .route("/v1/transfers/{id}/cancel", post(transfers::cancel_transfer).layer(signed.clone()))
         // #1310: mutating license routes require the same request signature as swaps/transfers.
         .route("/v1/licenses", post(licensing::create_license).layer(signed.clone()))
         .route("/v1/licenses/{id}", get(licensing::get_license))
@@ -1850,6 +1852,9 @@ mod tests {
             ("/v1/swap/1/accept", r#"{"buyer":"GBUYER"}"#),
             ("/v1/swap/1/reveal", r#"{"caller":"GSELLER","secret":"abcd","blinding_factor":"efgh"}"#),
             ("/v1/swap/1/cancel", r#"{"canceller":"GSELLER"}"#),
+            ("/v1/transfers/1/validate", "{}"),
+            ("/v1/transfers/1/escrow", r#"{"amount":100}"#),
+            ("/v1/transfers/1/cancel", "{}"),
         ];
         for (path, body) in cases {
             let resp = app
@@ -1872,16 +1877,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_signed_write_endpoint_accepts_valid_signature() {
-        let app = build_app();
-        let method = "POST";
-        let path = "/v1/ip/commit";
-        let body = r#"{"owner":"GADDR","commitment_hash":"abc"}"#;
+    /// Deterministic Ed25519 signer for tests, plus its Stellar public key.
+    fn test_signer(seed: u8) -> (ed25519_dalek::SigningKey, String) {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let public_key = stellar_strkey::Strkey::PublicKeyEd25519(
+            stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes()),
+        )
+        .to_string();
+        (signing_key, public_key)
+    }
+
+    /// Build a POST carrying valid request-signature headers for `signer`.
+    fn signed_post(
+        signer: &(ed25519_dalek::SigningKey, String),
+        path: &str,
+        body: &str,
+    ) -> Request<Body> {
+        let (signing_key, public_key) = signer;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let nonce = uuid::Uuid::new_v4().to_string();
         let body_hash = request_signing::hash_body(body.as_bytes());
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         let public_key =
@@ -1907,6 +1924,105 @@ mod tests {
         // Middleware verified the signature and let the request through; the
         // commit_ip stub then returns 400 ("not yet implemented").
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // ── #1525: transfer validate/escrow/cancel require a party's signature ────
+
+    #[tokio::test]
+    async fn test_transfer_validate_requires_party_signature() {
+        let seller = test_signer(30);
+        let buyer = test_signer(31);
+        let stranger = test_signer(32);
+        let created = transfers::create(
+            transfers::CreateTransferRequest {
+                ip_id: 1,
+                from: seller.1.clone(),
+                to: buyer.1.clone(),
+                price: 100,
+            },
+            1,
+        )
+        .unwrap();
+        let path = format!("/v1/transfers/{}/validate", created.id);
+
+        // A verified signature from a non-party is forbidden and changes nothing.
+        let resp = build_app().oneshot(signed_post(&stranger, &path, "")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            transfers::get(created.id).unwrap().status,
+            transfers::TransferStatus::Proposed
+        );
+
+        // The seller is a party, so validation goes through.
+        let resp = build_app().oneshot(signed_post(&seller, &path, "")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            transfers::get(created.id).unwrap().status,
+            transfers::TransferStatus::Validated
+        );
+    }
+
+    #[tokio::test]
+    async fn test_transfer_cancel_rejects_non_party() {
+        let seller = test_signer(33);
+        let buyer = test_signer(34);
+        let stranger = test_signer(35);
+        let created = transfers::create(
+            transfers::CreateTransferRequest {
+                ip_id: 1,
+                from: seller.1.clone(),
+                to: buyer.1.clone(),
+                price: 100,
+            },
+            1,
+        )
+        .unwrap();
+        let path = format!("/v1/transfers/{}/cancel", created.id);
+
+        let resp = build_app().oneshot(signed_post(&stranger, &path, "{}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            transfers::get(created.id).unwrap().status,
+            transfers::TransferStatus::Proposed
+        );
+    }
+
+    // ── #1526: DELETE /v1/webhooks/{id} requires auth and ownership ──────────
+
+    #[tokio::test]
+    async fn test_webhook_delete_requires_auth_and_ownership() {
+        std::env::set_var("JWT_SECRET", "test-secret-for-webhook-delete-0123456789");
+        let owner = "GOWNER_WEBHOOK_DELETE_TEST";
+        let hook = webhook::register(
+            "https://example.com/hook".to_string(),
+            vec!["*".to_string()],
+            owner.to_string(),
+        );
+        let path = format!("/v1/webhooks/{}", hook.id);
+        let delete = |token: Option<String>| {
+            let mut builder = Request::builder().method("DELETE").uri(&path);
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+
+        // No credentials: rejected by require_auth.
+        let resp = build_app().oneshot(delete(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(webhook::get(hook.id).is_some());
+
+        // Authenticated, but not the owner: 404, and the webhook is kept.
+        let (other_token, _) = auth::issue_tokens("GSOMEONE_ELSE_WEBHOOK_TEST").unwrap();
+        let resp = build_app().oneshot(delete(Some(other_token))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(webhook::get(hook.id).is_some());
+
+        // The owner may delete it.
+        let (owner_token, _) = auth::issue_tokens(owner).unwrap();
+        let resp = build_app().oneshot(delete(Some(owner_token))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(webhook::get(hook.id).is_none());
     }
 
     // ── #1204: CORS allowlist ────────────────────────────────────────────────

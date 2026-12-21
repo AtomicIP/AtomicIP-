@@ -18,6 +18,7 @@
  *  - Only the swap's seller may extend it; a missing or different requester is
  *    recorded as an error (fail closed, #1450)
  *  - Already EXPIRED swaps are recorded as errors (non-throwing)
+ *  - Swaps whose expiresAt is at or before now are recorded as errors and never revived
  */
 
 const EXTENDABLE_STATES = new Set(['PENDING', 'ACTIVE']);
