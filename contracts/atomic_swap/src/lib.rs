@@ -48,6 +48,9 @@ pub use types::*;
 mod validation;
 #[cfg(test)]
 mod protocol_config_tests;
+
+#[cfg(test)]
+mod batch_dependency_cycle_tests;
 use multi_currency::{MultiCurrencyConfig, SupportedToken, TokenMetadata};
 use price_oracle::{
     fetch_oracle_price_with_staleness_check, load_oracle_config, store_oracle_config,
@@ -186,7 +189,19 @@ pub enum ContractError {
     /// #1356: `withdraw_refund` called with no refund owed.
     NoPendingRefund = 92,
     /// #1515: `accept_admin` or `cancel_admin_proposal` called with no pending nomination.
-    NoPendingAdmin = 93,
+    NoPendingAdmin = 99,
+    /// #1516: insurance pool withdrawal amount must be positive.
+    InvalidWithdrawalAmount = 93,
+    /// #1516: withdrawal exceeds the pool's unreserved balance (`balance - reserved`).
+    InsufficientUnreservedBalance = 94,
+    /// #1517: funder withdrawal exceeds that funder's recorded contribution.
+    InsufficientFunderBalance = 95,
+    /// #1518: a batch dependency names a swap ID that is not part of the batch.
+    BatchDependencyOutOfBatch = 96,
+    /// #1518: the batch dependency graph contains a cycle and cannot be ordered.
+    BatchDependencyCycle = 97,
+    /// #1519: a schema comparison looked up an entry that does not exist.
+    UpgradeSchemaMalformed = 98,
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -354,6 +369,9 @@ pub enum DataKey {
     /// #354: Sum of all outstanding `InsuranceReserved` amounts for the token.
     /// The pool is collateralized while `InsurancePool >= InsuranceReservedTotal`.
     InsuranceReservedTotal(Address),
+    /// #1517: Maps (funder, token) → total the funder has contributed to the
+    /// token's insurance pool and not yet withdrawn. Premiums are not counted.
+    InsuranceFunderBalance(Address, Address),
     /// #353: Maps swap_id → RenegotiationOffer for pending renegotiation.
     SwapRenegotiations(u64),
     /// #352: Maps swap_id → escrow agent address.
@@ -2534,11 +2552,163 @@ impl AtomicSwap {
             .persistent()
             .extend_ttl(&pool_key, LEDGER_BUMP, LEDGER_BUMP);
 
+        // #1517: credit the funder's own contribution so they can see and
+        // withdraw their position.
+        let funder_key = DataKey::InsuranceFunderBalance(funder.clone(), token.clone());
+        let contributed: i128 = env.storage().persistent().get(&funder_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&funder_key, &(contributed + amount));
+        env.storage()
+            .persistent()
+            .extend_ttl(&funder_key, LEDGER_BUMP, LEDGER_BUMP);
+
         env.events().publish(
             (soroban_sdk::symbol_short!("ins_fund"),),
             InsurancePoolFundedEvent {
                 token,
                 funder,
+                amount,
+                new_balance,
+            },
+        );
+    }
+
+    /// #1516: Admin withdrawal of unreserved insurance pool funds.
+    ///
+    /// Only `InsurancePool - InsuranceReservedTotal` may leave the pool. Any
+    /// withdrawal that would drop the balance below outstanding reservations is
+    /// rejected with `InsufficientUnreservedBalance`, so reserved coverage can
+    /// always be paid out. Funds are sent to the admin.
+    pub fn withdraw_insurance_pool(env: Env, admin: Address, token: Address, amount: i128) {
+        admin.require_auth();
+        Self::require_insurance_admin(&env, &admin);
+
+        Self::withdraw_unreserved_pool(&env, &token, &admin, amount);
+    }
+
+    /// Admin check for insurance pool withdrawals.
+    ///
+    /// `initialize` records the admin in persistent storage, `set_admin` writes
+    /// instance storage, and `require_admin` reads only instance storage, so it
+    /// rejects the initialized admin. This check accepts the caller only when it
+    /// matches every admin record that exists, so an admin rotated out of one
+    /// record cannot pass on the stale copy.
+    fn require_insurance_admin(env: &Env, caller: &Address) {
+        let persistent: Option<Address> = env.storage().persistent().get(&DataKey::Admin);
+        let instance: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        if persistent.is_none() && instance.is_none() {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::NotInitialized as u32,
+            ));
+        }
+
+        let matches_persistent = persistent.as_ref().map_or(true, |admin| admin == caller);
+        let matches_instance = instance.as_ref().map_or(true, |admin| admin == caller);
+        if !(matches_persistent && matches_instance) {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::Unauthorized as u32,
+            ));
+        }
+    }
+
+    /// #1517: Contribution `funder` has made to `token`'s insurance pool and not
+    /// yet withdrawn. Zero for addresses that never funded the pool.
+    pub fn get_funder_balance(env: Env, funder: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::InsuranceFunderBalance(funder, token))
+            .unwrap_or(0)
+    }
+
+    /// #1517: Withdraw part or all of `funder`'s own contribution to the pool.
+    ///
+    /// Limited twice: to the funder's recorded contribution (`InsufficientFunderBalance`)
+    /// and to the pool's unreserved balance, so a funder can never take coverage
+    /// that backs an outstanding policy (`InsufficientUnreservedBalance`).
+    pub fn withdraw_funder_balance(env: Env, funder: Address, token: Address, amount: i128) {
+        funder.require_auth();
+
+        if amount <= 0 {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::InvalidWithdrawalAmount as u32,
+            ));
+        }
+
+        let funder_key = DataKey::InsuranceFunderBalance(funder.clone(), token.clone());
+        let contributed: i128 = env.storage().persistent().get(&funder_key).unwrap_or(0);
+        if amount > contributed {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::InsufficientFunderBalance as u32,
+            ));
+        }
+
+        // Debit the ledger before the pool transfer; a panic in the pool helper
+        // reverts the whole invocation, so the ledger cannot drift.
+        let remaining = contributed - amount;
+        if remaining == 0 {
+            env.storage().persistent().remove(&funder_key);
+        } else {
+            env.storage().persistent().set(&funder_key, &remaining);
+            env.storage()
+                .persistent()
+                .extend_ttl(&funder_key, LEDGER_BUMP, LEDGER_BUMP);
+        }
+
+        Self::withdraw_unreserved_pool(&env, &token, &funder, amount);
+    }
+
+    /// Debit `amount` from the token's insurance pool and transfer it to
+    /// `recipient`. Shared by every path that removes funds from the pool.
+    ///
+    /// Rejects non-positive amounts and anything above the unreserved balance.
+    /// State is updated before the transfer so the pool never reads as
+    /// over-funded while tokens are in flight.
+    fn withdraw_unreserved_pool(env: &Env, token: &Address, recipient: &Address, amount: i128) {
+        if amount <= 0 {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::InvalidWithdrawalAmount as u32,
+            ));
+        }
+
+        let pool_key = DataKey::InsurancePool(token.clone());
+        let balance: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+        let reserved: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::InsuranceReservedTotal(token.clone()))
+            .unwrap_or(0);
+
+        // Saturates at zero when the pool is already under-collateralized, so
+        // an undercollateralized pool yields nothing withdrawable.
+        let unreserved = if balance > reserved {
+            balance - reserved
+        } else {
+            0
+        };
+        if amount > unreserved {
+            env.panic_with_error(Error::from_contract_error(
+                ContractError::InsufficientUnreservedBalance as u32,
+            ));
+        }
+
+        let new_balance = balance - amount;
+        env.storage().persistent().set(&pool_key, &new_balance);
+        env.storage()
+            .persistent()
+            .extend_ttl(&pool_key, LEDGER_BUMP, LEDGER_BUMP);
+
+        token::Client::new(env, token).transfer(
+            &env.current_contract_address(),
+            recipient,
+            &amount,
+        );
+
+        env.events().publish(
+            (soroban_sdk::symbol_short!("ins_wd"),),
+            InsurancePoolWithdrawnEvent {
+                token: token.clone(),
+                recipient: recipient.clone(),
                 amount,
                 new_balance,
             },
@@ -6937,41 +7107,8 @@ impl AtomicSwap {
             ));
         }
 
-        let mut remaining = swap_ids.clone();
-        let mut ordered = Vec::new(&env);
-        while !remaining.is_empty() {
-            let mut selected = None;
-            for i in 0..remaining.len() {
-                let candidate = remaining.get(i).unwrap();
-                let original_index = swap_ids.iter().position(|id| id == candidate).unwrap();
-                let mut ready = true;
-                for dependency in dependencies.get(original_index as u32).unwrap().iter() {
-                    if remaining.iter().any(|id| id == dependency) {
-                        ready = false;
-                        break;
-                    }
-                    let record = require_swap_exists(&env, dependency);
-                    if record.status != SwapStatus::Completed {
-                        ready = false;
-                        break;
-                    }
-                }
-                if ready {
-                    selected = Some(i);
-                    break;
-                }
-            }
-
-            if let Some(index) = selected {
-                let swap_id = remaining.get(index).unwrap();
-                ordered.push_back(swap_id);
-                remaining.remove(index);
-            } else {
-                env.panic_with_error(Error::from_contract_error(
-                    ContractError::BatchDependencyNotMet as u32,
-                ));
-            }
-        }
+        // #1518: validate and order before any swap is touched.
+        let ordered = Self::order_batch_dependencies(&env, &swap_ids, &dependencies);
 
         for i in 0..swap_ids.len() {
             let swap_id = swap_ids.get(i).unwrap();
@@ -6987,6 +7124,85 @@ impl AtomicSwap {
         }
 
         Self::execute_batch_swaps_ordered(&env, ordered, atomic)
+    }
+
+    /// #1518: Order `swap_ids` so every swap runs after all of its dependencies.
+    ///
+    /// Validated in full before any swap executes:
+    /// - a dependency that is not in `swap_ids` is rejected with
+    ///   `BatchDependencyOutOfBatch`, since its state cannot be ordered here;
+    /// - a dependency cycle, including a swap that depends on itself, is rejected
+    ///   with `BatchDependencyCycle`.
+    ///
+    /// Kahn-style: each pass emits every swap whose dependencies were already
+    /// emitted. A pass that emits nothing while swaps remain means each remaining
+    /// swap waits on another remaining swap, which is a cycle.
+    fn order_batch_dependencies(
+        env: &Env,
+        swap_ids: &Vec<u64>,
+        dependencies: &Vec<Vec<u64>>,
+    ) -> Vec<u64> {
+        let len = swap_ids.len();
+
+        // Resolve every dependency ID to its batch index once, rejecting unknowns.
+        let mut dep_indices: Vec<Vec<u32>> = Vec::new(env);
+        for i in 0..len {
+            let mut indices: Vec<u32> = Vec::new(env);
+            for dependency in dependencies.get(i).unwrap().iter() {
+                match Self::batch_index_of(swap_ids, dependency) {
+                    Some(index) => indices.push_back(index),
+                    None => env.panic_with_error(Error::from_contract_error(
+                        ContractError::BatchDependencyOutOfBatch as u32,
+                    )),
+                }
+            }
+            dep_indices.push_back(indices);
+        }
+
+        let mut done: Vec<bool> = Vec::new(env);
+        for _ in 0..len {
+            done.push_back(false);
+        }
+        let mut ordered: Vec<u64> = Vec::new(env);
+
+        while ordered.len() < len {
+            let mut progressed = false;
+            for i in 0..len {
+                if done.get(i).unwrap() {
+                    continue;
+                }
+                let mut ready = true;
+                for dep in dep_indices.get(i).unwrap().iter() {
+                    if !done.get(dep).unwrap() {
+                        ready = false;
+                        break;
+                    }
+                }
+                if ready {
+                    done.set(i, true);
+                    ordered.push_back(swap_ids.get(i).unwrap());
+                    progressed = true;
+                }
+            }
+
+            if !progressed {
+                env.panic_with_error(Error::from_contract_error(
+                    ContractError::BatchDependencyCycle as u32,
+                ));
+            }
+        }
+
+        ordered
+    }
+
+    /// Position of `id` within the batch, or `None` if it is not part of it.
+    fn batch_index_of(swap_ids: &Vec<u64>, id: u64) -> Option<u32> {
+        for j in 0..swap_ids.len() {
+            if swap_ids.get(j).unwrap() == id {
+                return Some(j);
+            }
+        }
+        None
     }
 
     fn execute_batch_swaps_ordered(env: &Env, swap_ids: Vec<u64>, atomic: bool) -> Vec<bool> {
@@ -7851,6 +8067,7 @@ mod insurance_reserve_tests {
     struct Pool {
         contract_id: Address,
         token: Address,
+        admin: Address,
         funder: Address,
         buyer_a: Address,
         buyer_b: Address,
@@ -7877,6 +8094,7 @@ mod insurance_reserve_tests {
         let buyer_b = Address::generate(env);
         let funder = Address::generate(env);
         let token_admin = Address::generate(env);
+        let admin = Address::generate(env);
 
         let registry_id = env.register(IpRegistry, ());
         let registry = IpRegistryClient::new(env, &registry_id);
@@ -7893,7 +8111,7 @@ mod insurance_reserve_tests {
 
         let contract_id = env.register(AtomicSwap, ());
         let client = AtomicSwapClient::new(env, &contract_id);
-        client.initialize(&<soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env), &registry_id);
+        client.initialize(&admin, &registry_id);
 
         let swap_a = client.initiate_swap(
             &token, &ip_a, &seller, &PRICE, &buyer_a, &0u32, &None, &0i128, &true,
@@ -7907,6 +8125,7 @@ mod insurance_reserve_tests {
         Pool {
             contract_id,
             token,
+            admin,
             funder,
             buyer_a,
             buyer_b,
@@ -8039,5 +8258,269 @@ mod insurance_reserve_tests {
         });
         mark_claimable(&env, &pool.contract_id, pool.swap_a);
         client.claim_insurance(&pool.swap_a);
+    }
+
+    // ── #1516: admin withdrawal limited to the unreserved balance ────────────
+
+    /// Funded pool: balance = 2 * PREMIUM + 4 * PRICE, reserved = 2 * PRICE,
+    /// so the unreserved balance is 2 * PREMIUM + 2 * PRICE.
+    const FUNDED_UNRESERVED: i128 = PREMIUM * 2 + PRICE * 2;
+
+    #[test]
+    fn test_admin_withdraws_exactly_the_unreserved_balance() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        let before = client.get_insurance_pool_status(&pool.token);
+        assert_eq!(before.balance - before.reserved, FUNDED_UNRESERVED);
+
+        client.withdraw_insurance_pool(&pool.admin, &pool.token, &FUNDED_UNRESERVED);
+
+        // Only reserved coverage remains, and it is still fully collateralized.
+        let after = client.get_insurance_pool_status(&pool.token);
+        assert_eq!(after.balance, PRICE * 2);
+        assert_eq!(after.reserved, PRICE * 2);
+        assert!(after.collateralized);
+        assert_eq!(after.shortfall, 0);
+
+        let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+        assert_eq!(token_client.balance(&pool.admin), FUNDED_UNRESERVED);
+    }
+
+    /// One unit above the unreserved balance would eat into reserved coverage.
+    /// Contract error #94, `InsufficientUnreservedBalance`.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #94)")]
+    fn test_withdraw_one_unit_above_unreserved_is_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        client.withdraw_insurance_pool(&pool.admin, &pool.token, &(FUNDED_UNRESERVED + 1));
+    }
+
+    /// An under-collateralized pool has no unreserved balance, so reserved
+    /// coverage cannot be withdrawn even by a single unit.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #94)")]
+    fn test_reserved_coverage_cannot_be_withdrawn() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+
+        // Pool holds only the two premiums against 2 * PRICE reserved.
+        client.withdraw_insurance_pool(&pool.admin, &pool.token, &1);
+    }
+
+    /// Contract error #93, `InvalidWithdrawalAmount`.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #93)")]
+    fn test_withdraw_zero_amount_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        client.withdraw_insurance_pool(&pool.admin, &pool.token, &0);
+    }
+
+    /// Contract error #23, `Unauthorized`: only the admin may withdraw.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #23)")]
+    fn test_withdraw_by_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        let intruder = Address::generate(&env);
+        client.withdraw_insurance_pool(&intruder, &pool.token, &1);
+    }
+
+    /// Paying a claim releases its reservation, so the freed coverage becomes
+    /// withdrawable while the remaining policy stays fully backed.
+    #[test]
+    fn test_claim_releases_reservation_into_withdrawable_balance() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        mark_claimable(&env, &pool.contract_id, pool.swap_a);
+        client.claim_insurance(&pool.swap_a);
+
+        // Balance 4040 - 1000 paid = 3040; reserved 2000 - 1000 released = 1000.
+        // The payout lowers balance and reservation equally, so the unreserved
+        // balance is unchanged at FUNDED_UNRESERVED.
+        let status = client.get_insurance_pool_status(&pool.token);
+        assert_eq!(status.reserved, PRICE);
+        assert_eq!(status.balance, PREMIUM * 2 + PRICE * 3);
+        assert_eq!(status.balance - status.reserved, FUNDED_UNRESERVED);
+
+        client.withdraw_insurance_pool(&pool.admin, &pool.token, &FUNDED_UNRESERVED);
+
+        let after = client.get_insurance_pool_status(&pool.token);
+        assert_eq!(after.balance, PRICE);
+        assert_eq!(after.reserved, PRICE);
+        assert!(after.collateralized);
+    }
+
+    // ── #1517: per-funder contribution ledger ────────────────────────────────
+
+    /// A second funder holding `amount` of the pool token.
+    fn second_funder(env: &Env, pool: &Pool, amount: i128) -> Address {
+        let funder = Address::generate(env);
+        StellarAssetClient::new(env, &pool.token).mint(&funder, &amount);
+        funder
+    }
+
+    #[test]
+    fn test_funder_ledger_tracks_each_funder_separately() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        let funder_b = second_funder(&env, &pool, PRICE * 2);
+
+        client.fund_insurance_pool(&pool.funder, &pool.token, &PRICE);
+        client.fund_insurance_pool(&funder_b, &pool.token, &(PRICE * 2));
+        client.fund_insurance_pool(&pool.funder, &pool.token, &PRICE);
+
+        assert_eq!(client.get_funder_balance(&pool.funder, &pool.token), PRICE * 2);
+        assert_eq!(client.get_funder_balance(&funder_b, &pool.token), PRICE * 2);
+
+        // Premiums are not contributions: the buyers have no funder position.
+        assert_eq!(client.get_funder_balance(&pool.buyer_a, &pool.token), 0);
+        assert_eq!(client.get_funder_balance(&pool.buyer_b, &pool.token), 0);
+
+        // The per-funder ledgers sum to the funded part of the pool.
+        let status = client.get_insurance_pool_status(&pool.token);
+        assert_eq!(status.balance, PREMIUM * 2 + PRICE * 4);
+    }
+
+    #[test]
+    fn test_funder_partial_withdrawals_reduce_ledger_and_pool() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 3));
+
+        // Unreserved = (40 + 3000) - 2000 = 1040.
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &PRICE);
+        assert_eq!(client.get_funder_balance(&pool.funder, &pool.token), PRICE * 2);
+        assert_eq!(
+            client.get_insurance_pool_status(&pool.token).balance,
+            PREMIUM * 2 + PRICE * 2
+        );
+
+        // Only 40 unreserved remains after the first withdrawal.
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &(PREMIUM * 2));
+        assert_eq!(
+            client.get_funder_balance(&pool.funder, &pool.token),
+            PRICE * 2 - PREMIUM * 2
+        );
+
+        let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+        // Minted PRICE * 4, funded PRICE * 3, withdrew PRICE + PREMIUM * 2.
+        assert_eq!(token_client.balance(&pool.funder), PRICE + PRICE + PREMIUM * 2);
+    }
+
+    #[test]
+    fn test_funders_withdraw_independently_from_each_other() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        let funder_b = second_funder(&env, &pool, PRICE * 2);
+
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 2));
+        client.fund_insurance_pool(&funder_b, &pool.token, &(PRICE * 2));
+
+        // Unreserved = (40 + 4000) - 2000 = 2040, so 1000 + 1000 fits.
+        client.withdraw_funder_balance(&funder_b, &pool.token, &PRICE);
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &PRICE);
+
+        assert_eq!(client.get_funder_balance(&pool.funder, &pool.token), PRICE);
+        assert_eq!(client.get_funder_balance(&funder_b, &pool.token), PRICE);
+    }
+
+    /// Contract error #95, `InsufficientFunderBalance`: a funder cannot withdraw
+    /// more than they contributed, even when the pool has spare balance.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #95)")]
+    fn test_funder_cannot_withdraw_more_than_contributed() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        // Unreserved balance is 2040, but the funder only contributed 4000.
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &(PRICE * 4 + 1));
+    }
+
+    /// Contract error #94, `InsufficientUnreservedBalance`: a funder's share is
+    /// still bounded by the unreserved pool, so reserved coverage stays backed.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #94)")]
+    fn test_funder_cannot_withdraw_reserved_coverage() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &(FUNDED_UNRESERVED + 1));
+    }
+
+    /// Contract error #93, `InvalidWithdrawalAmount`.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #93)")]
+    fn test_funder_zero_withdrawal_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let pool = setup_two_policies(&env);
+        let client = AtomicSwapClient::new(&env, &pool.contract_id);
+        client.fund_insurance_pool(&pool.funder, &pool.token, &(PRICE * 4));
+
+        client.withdraw_funder_balance(&pool.funder, &pool.token, &0);
+    }
+
+    /// A funder who withdraws their full contribution from a pool with no open
+    /// reservations has the ledger entry cleared and the pool drained to zero.
+    /// Uses a bare pool: `setup_two_policies` always carries reservations, which
+    /// would make the full contribution unwithdrawable by design.
+    #[test]
+    fn test_full_withdrawal_clears_funder_position() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let funder = Address::generate(&env);
+        let token = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        StellarAssetClient::new(&env, &token).mint(&funder, &PRICE);
+
+        let registry_id = env.register(IpRegistry, ());
+        let contract_id = env.register(AtomicSwap, ());
+        let client = AtomicSwapClient::new(&env, &contract_id);
+        client.initialize(&admin, &registry_id);
+
+        client.fund_insurance_pool(&funder, &token, &PRICE);
+        client.withdraw_funder_balance(&funder, &token, &PRICE);
+
+        assert_eq!(client.get_funder_balance(&funder, &token), 0);
+        assert_eq!(client.get_insurance_pool_status(&token).balance, 0);
+        assert_eq!(soroban_sdk::token::Client::new(&env, &token).balance(&funder), PRICE);
     }
 }
