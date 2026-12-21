@@ -270,9 +270,9 @@ pub enum ContractError {
     /// The commitment has been archived and can no longer be revealed.
     CommitmentArchived = 68,
     /// #1513: The archive was applied by admin policy and the owner cannot lift it.
-    ArchivePolicyLocked = 88,
+    ArchivePolicyLocked = 92,
     /// #1514: A snapshot was taken fewer ledgers ago than the configured cooldown.
-    SnapshotCooldownActive = 89,
+    SnapshotCooldownActive = 93,
     /// Write-once notarization: the IP already has a notary signature.
     AlreadyNotarized = 60,
     /// #1150: Access level must be 1, 2 or 3.
