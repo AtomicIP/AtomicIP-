@@ -16,6 +16,7 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::handlers::now_timestamp;
 use crate::schemas::ErrorResponse;
@@ -82,8 +83,53 @@ impl TransferError {
     }
 }
 
+/// Hot store: only active (non-terminal) transfers live here.
 static TRANSFERS: Lazy<DashMap<u64, Transfer>> = Lazy::new(DashMap::new);
+/// Archive store: terminal (settled/cancelled) transfers, keyed by ID.
+static ARCHIVE: Lazy<DashMap<u64, ArchivedTransfer>> = Lazy::new(DashMap::new);
 static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// How long terminal transfers are retained in the archive before being purged.
+pub const ARCHIVE_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
+#[derive(Debug, Clone)]
+struct ArchivedTransfer {
+    transfer: Transfer,
+    /// Wall-clock time (unix seconds) at which this record may be purged.
+    expires_at: u64,
+}
+
+impl TransferStatus {
+    /// Terminal transfers are moved out of the hot store into the archive.
+    fn is_terminal(self) -> bool {
+        matches!(self, TransferStatus::Settled | TransferStatus::Cancelled)
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Move a terminal transfer from the hot store into the archive with a retention deadline.
+fn archive_terminal(transfer: Transfer) {
+    let expires_at = unix_now().saturating_add(ARCHIVE_RETENTION_SECS);
+    ARCHIVE.insert(
+        transfer.id,
+        ArchivedTransfer {
+            transfer,
+            expires_at,
+        },
+    );
+}
+
+/// Drop archived transfers whose retention window has elapsed.
+fn purge_expired_archive() {
+    let now = unix_now();
+    ARCHIVE.retain(|_, entry| entry.expires_at > now);
+}
 
 /// Open a new transfer proposal for an IP between two distinct parties.
 pub fn create(req: CreateTransferRequest, now: u64) -> Result<Transfer, TransferError> {
@@ -112,7 +158,11 @@ pub fn create(req: CreateTransferRequest, now: u64) -> Result<Transfer, Transfer
 }
 
 pub fn get(id: u64) -> Option<Transfer> {
-    TRANSFERS.get(&id).map(|t| t.clone())
+    if let Some(t) = TRANSFERS.get(&id) {
+        return Some(t.clone());
+    }
+    purge_expired_archive();
+    ARCHIVE.get(&id).map(|entry| entry.transfer.clone())
 }
 
 /// Mark a proposal as validated, ready for escrow funding.
@@ -177,9 +227,17 @@ fn transition(
     id: u64,
     apply: impl FnOnce(&mut Transfer) -> Result<(), TransferError>,
 ) -> Result<Transfer, TransferError> {
-    let mut entry = TRANSFERS.get_mut(&id).ok_or(TransferError::NotFound(id))?;
-    apply(&mut entry)?;
-    Ok(entry.clone())
+    let updated = {
+        let mut entry = TRANSFERS.get_mut(&id).ok_or(TransferError::NotFound(id))?;
+        apply(&mut entry)?;
+        entry.clone()
+    };
+    if updated.status.is_terminal() {
+        // Remove from the hot store and retain it in the archive instead.
+        TRANSFERS.remove(&id);
+        archive_terminal(updated.clone());
+    }
+    Ok(updated)
 }
 
 fn respond(result: Result<Transfer, TransferError>) -> Result<Json<Transfer>, (StatusCode, Json<ErrorResponse>)> {
@@ -286,6 +344,44 @@ mod tests {
     #[test]
     fn unknown_transfer_is_not_found() {
         assert_eq!(validate(u64::MAX), Err(TransferError::NotFound(u64::MAX)));
+    }
+
+    #[test]
+    fn terminal_transfers_are_archived_and_retrievable_by_id() {
+        // Settled transfer leaves the hot store but stays retrievable.
+        let settled = create(request(250), 10).unwrap();
+        validate(settled.id).unwrap();
+        fund_escrow(settled.id, 250, 20).unwrap();
+        assert!(!TRANSFERS.contains_key(&settled.id), "settled transfer must leave the hot store");
+        assert!(ARCHIVE.contains_key(&settled.id), "settled transfer must be archived");
+        let fetched = get(settled.id).expect("archived settled transfer must be retrievable by ID");
+        assert_eq!(fetched.status, TransferStatus::Settled);
+        assert_eq!(fetched.settled_at, Some(20));
+
+        // Cancelled transfer leaves the hot store but stays retrievable.
+        let cancelled = create(request(75), 30).unwrap();
+        cancel(cancelled.id).unwrap();
+        assert!(!TRANSFERS.contains_key(&cancelled.id), "cancelled transfer must leave the hot store");
+        assert!(ARCHIVE.contains_key(&cancelled.id), "cancelled transfer must be archived");
+        let fetched = get(cancelled.id).expect("archived cancelled transfer must be retrievable by ID");
+        assert_eq!(fetched.status, TransferStatus::Cancelled);
+
+        // Active transfers remain in the hot store only.
+        let active = create(request(5), 40).unwrap();
+        assert!(TRANSFERS.contains_key(&active.id));
+        assert!(!ARCHIVE.contains_key(&active.id));
+    }
+
+    #[test]
+    fn expired_archive_entries_are_purged() {
+        let transfer = create(request(15), 1).unwrap();
+        cancel(transfer.id).unwrap();
+        // Force the retention deadline into the past.
+        if let Some(mut entry) = ARCHIVE.get_mut(&transfer.id) {
+            entry.expires_at = 0;
+        }
+        assert!(get(transfer.id).is_none(), "expired archive entries must not be retrievable");
+        assert!(!ARCHIVE.contains_key(&transfer.id), "expired archive entries must be purged");
     }
 
     #[test]
