@@ -26,4 +26,22 @@ describe('bulkProcessSwaps error codes', () => {
       errorCode: 'ERR_SWAP_EXECUTION',
     });
   });
+
+  it('reports duplicate swapIds without calling the executor', () => {
+    const executor = jest.fn();
+    const result = bulkProcessSwaps(
+      [
+        { swapId: 'swap-1', action: 'swap' },
+        { swapId: 'swap-1', action: 'cancel' }
+      ],
+      executor
+    );
+
+    expect(executor).not.toHaveBeenCalled();
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors.map((error) => error.errorCode)).toEqual([
+      'ERR_DUPLICATE_SWAP_ID',
+      'ERR_DUPLICATE_SWAP_ID'
+    ]);
+  });
 });

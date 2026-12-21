@@ -3,6 +3,8 @@
  *
  * Allows a caller to submit a collection of related swap actions in a single
  * orchestration step rather than forcing one API round-trip per swap.
+ * Duplicate swapIds are reported as failed entries and none of those entries
+ * are passed to the executor.
  */
 
 function validateSwapOperation(operation, index) {
@@ -28,18 +30,47 @@ function bulkProcessSwaps(swaps, executor, options = {}) {
   const maxConcurrency = (options.maxConcurrency ?? swaps.length) || 1;
   const results = [];
   const errors = [];
+  const validationErrors = new Map();
+  const seenSwapIds = new Set();
+  const duplicateSwapIds = new Set();
+
+  for (let index = 0; index < swaps.length; index += 1) {
+    try {
+      validateSwapOperation(swaps[index], index);
+    } catch (error) {
+      validationErrors.set(index, error);
+      continue;
+    }
+
+    const swapId = swaps[index].swapId;
+    if (seenSwapIds.has(swapId)) {
+      duplicateSwapIds.add(swapId);
+    } else {
+      seenSwapIds.add(swapId);
+    }
+  }
 
   for (let index = 0; index < swaps.length; index += 1) {
     const swap = swaps[index];
-    try {
-      validateSwapOperation(swap, index);
-    } catch (error) {
+    const validationError = validationErrors.get(index);
+    if (validationError) {
       errors.push({
         index,
         swapId: swap?.swapId ?? null,
         status: "failed",
-        error: error.message,
+        error: validationError.message,
         errorCode: "ERR_INVALID_SWAP_OPERATION",
+      });
+      continue;
+    }
+
+    if (duplicateSwapIds.has(swap.swapId)) {
+      errors.push({
+        index,
+        swapId: swap.swapId,
+        status: 'failed',
+        error: 'Duplicate swapId in batch.',
+        errorCode: 'ERR_DUPLICATE_SWAP_ID'
       });
       continue;
     }
