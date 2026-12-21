@@ -1762,3 +1762,14 @@ Existing commitments keep the `IpPowDifficulty` they were created under. Only ne
 |---|---|---|
 | `NotInitialized` | 36 | No admin is configured |
 | `PowDifficultyOutOfBounds` | 91 | `new_difficulty` is outside `[1, 32]` |
+
+---
+
+## Atomic Swap: Supported-Token Errors
+
+`remove_supported_token` (admin only) reports each refusal with a dedicated error code.
+
+| Error | Code | Description |
+|---|---|---|
+| `TokenRemovalUnsupported` | 100 | Removal of a non-default supported token is not implemented yet. The token stays enabled. |
+| `CannotRemoveDefaultToken` | 101 | The default token cannot be removed. The token stays enabled. |

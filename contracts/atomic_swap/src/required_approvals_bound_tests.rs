@@ -36,12 +36,11 @@ mod required_approvals_bound_tests {
     }
 
     fn setup_contract<'a>(env: &'a Env, registry_id: &Address) -> AtomicSwapClient<'a> {
+        env.mock_all_auths();
         let contract_id = env.register(AtomicSwap, ());
         let client = AtomicSwapClient::new(env, &contract_id);
-        client.initialize(
-            &<soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(env),
-            registry_id,
-        );
+        let admin = Address::generate(env);
+        client.initialize(&admin, registry_id);
         client
     }
 

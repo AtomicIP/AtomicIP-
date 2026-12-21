@@ -28,6 +28,8 @@ mod contingency_tests;
 #[cfg(test)]
 mod auction_swap_lock_tests;
 mod swap_acceptance_guard_tests;
+#[cfg(test)]
+mod supported_token_tests;
 mod required_approvals_bound_tests;
 #[cfg(test)]
 mod referrer_validation_tests;
@@ -202,6 +204,13 @@ pub enum ContractError {
     BatchDependencyCycle = 97,
     /// #1519: a schema comparison looked up an entry that does not exist.
     UpgradeSchemaMalformed = 98,
+    /// #1520: `remove_supported_token` cannot yet remove a non-default token.
+    /// Removal needs an in-flight swap index per token, which does not exist,
+    /// so the call is refused instead of reporting a silent success.
+    TokenRemovalUnsupported = 100,
+    /// #1521: `remove_supported_token` was asked to remove the default token.
+    /// Distinct from `UnauthorizedUpg`, which describes an upgrade failure.
+    CannotRemoveDefaultToken = 101,
 }
 
 /// #1353: shortest auction duration accepted by `start_ip_auction` (1 hour).
@@ -3362,13 +3371,15 @@ impl AtomicSwap {
             .get(&DataKey::MultiCurrencyConfig)
             .ok_or(ContractError::SwapNotFound)?;
 
-        // Cannot remove the default token.
+        // #1521: the default token cannot be removed.
         if config.default_token == token {
-            return Err(ContractError::UnauthorizedUpg);
+            return Err(ContractError::CannotRemoveDefaultToken);
         }
 
-        // Removal of non-default tokens is a future enhancement.
-        Ok(())
+        // #1520: Removal of non-default tokens is not implemented. Swaps record
+        // their token by address and there is no per-token in-flight index to
+        // guard against, so refuse explicitly rather than report a no-op success.
+        Err(ContractError::TokenRemovalUnsupported)
     }
 
     /// Read a swap record. Returns `None` if the swap_id does not exist.
@@ -5874,8 +5885,12 @@ impl AtomicSwap {
     /// #1087: Dispute trigger. The buyer or seller locks an escrow-mode swap in
     /// `Accepted` state. While locked, buyer releases return `false` and
     /// `escrow_withdraw` panics until an admin resolves the dispute via
-    /// `resolve_escrow_dispute`. Returns `false` if the escrow was already locked.
-    pub fn lock_escrow(env: Env, swap_id: u64, caller: Address) -> bool {
+    /// `resolve_escrow_dispute`.
+    ///
+    /// #1522: Returns `EscrowLockOutcome::Locked` when this call takes the lock,
+    /// and `EscrowLockOutcome::AlreadyLocked` when it was already locked. The
+    /// `esc_lck` event is published only on the `Locked` transition.
+    pub fn lock_escrow(env: Env, swap_id: u64, caller: Address) -> EscrowLockOutcome {
         let swap = require_swap_exists(&env, swap_id);
         caller.require_auth();
         require_seller_or_buyer(&env, &caller, &swap);
@@ -5883,7 +5898,7 @@ impl AtomicSwap {
         require_swap_status(&env, &swap, SwapStatus::Accepted, ContractError::NotAccepted);
 
         if Self::is_escrow_locked(&env, swap_id) {
-            return false;
+            return EscrowLockOutcome::AlreadyLocked;
         }
 
         env.storage()
@@ -5899,7 +5914,7 @@ impl AtomicSwap {
             (soroban_sdk::symbol_short!("esc_lck"),),
             EscrowLockedEvent { swap_id, caller },
         );
-        true
+        EscrowLockOutcome::Locked
     }
 
     /// #1087: Admin resolves an escrow dispute.
@@ -6386,6 +6401,10 @@ impl AtomicSwap {
     /// #1089: Runs and clears the swap's finality callbacks. Callable by anyone
     /// once settlement is final. Returns how many callbacks ran. Callbacks are
     /// cleared before any is invoked, so a re-entrant call cannot repeat them.
+    ///
+    /// #1523: Each callback publishes one `fin_cb` event with its target
+    /// contract, function, and outcome. A failing callback is recorded as
+    /// `succeeded: false` and does not stop the callbacks after it.
     pub fn execute_finality_callbacks(env: Env, swap_id: u64) -> u32 {
         if !Self::settlement_is_final(&env, swap_id) {
             env.panic_with_error(Error::from_contract_error(
@@ -6403,13 +6422,23 @@ impl AtomicSwap {
 
         let args: Vec<Val> = Vec::from_array(&env, [swap_id.into_val(&env)]);
         for callback in callbacks.iter() {
-            let _: Val = env.invoke_contract(&callback.contract, &callback.function, args.clone());
+            // try_invoke_contract records a failing callback as its own outcome;
+            // a plain invoke would revert the whole batch and lose the event.
+            let succeeded = matches!(
+                env.try_invoke_contract::<Val, Error>(
+                    &callback.contract,
+                    &callback.function,
+                    args.clone(),
+                ),
+                Ok(Ok(_))
+            );
             env.events().publish(
                 (soroban_sdk::symbol_short!("fin_cb"),),
                 FinalityCallbackExecutedEvent {
                     swap_id,
                     contract: callback.contract.clone(),
                     function: callback.function.clone(),
+                    succeeded,
                 },
             );
         }
