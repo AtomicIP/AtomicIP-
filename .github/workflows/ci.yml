@@ -42,6 +42,9 @@ jobs:
         # (e.g. `#[ignore = "reason (#1234)"]`). See scripts/check-disabled-tests.sh.
         run: ./scripts/check-disabled-tests.sh
 
+      - name: Guard API module unwraps (#1540)
+        run: ./scripts/check-api-module-unwraps.sh
+
       - name: Check ADR links
         run: ./scripts/check-adr-links.sh
 
