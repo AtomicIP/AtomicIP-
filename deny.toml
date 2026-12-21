@@ -1,0 +1,64 @@
+# cargo-deny policy (#1567)
+# Run: cargo deny check
+# See: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = []
+
+# ── Licenses ─────────────────────────────────────────────────────────────────
+[licenses]
+# Only well-known permissive and weak-copyleft licenses are allowed.
+# If a new dependency requires a different license, add it here with a comment
+# explaining the rationale and the expected expiry (e.g. when the dep is dropped).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    # Zlib is used by several compression crates transitively pulled in by soroban-sdk.
+    "Zlib",
+]
+# Treat unlicensed crates as an error.
+unlicensed = "deny"
+# Treat crates whose license cannot be determined as an error.
+default = "deny"
+# Confidence threshold for SPDX expression matching (0.0–1.0).
+confidence-threshold = 0.8
+
+# ── Banned crates ─────────────────────────────────────────────────────────────
+[bans]
+# Deny duplicate versions of the same crate by default; use `skip` to allow
+# known transitive duplicates that cannot be resolved without upstream changes.
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Outright-banned crates. Add entries here when a crate is known to be
+# abandoned, unsound, or superseded and direct removal is not yet possible.
+deny = []
+
+# Known duplicate-version exceptions. Remove entries once upstream resolves them.
+skip = []
+
+# ── Sources ──────────────────────────────────────────────────────────────────
+[sources]
+# Only allow crates from crates.io and git dependencies explicitly listed below.
+# This prevents accidental pulls from unknown registries or unreviewed git refs.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+# ── Advisories ───────────────────────────────────────────────────────────────
+# Advisory checking is handled separately by cargo-audit (see .cargo/audit.toml).
+# cargo-deny duplicates the check here so a single `cargo deny check` covers all
+# policy dimensions without requiring a separate audit invocation.
+[advisories]
+# RUSTSEC-2024-0436: `paste` is unmaintained (archived by dtolnay, 2024-10-07).
+# Transitive dependency via soroban-sdk 26.0.1 → soroban-env-host → ark-ff.
+# No direct dependency; cannot remove without upstream soroban-sdk migration.
+# TODO: Remove once soroban-sdk drops `paste`. Revisit by 2025-07-01.
+ignore = ["RUSTSEC-2024-0436"]
