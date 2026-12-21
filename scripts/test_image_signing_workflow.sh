@@ -10,7 +10,7 @@
 # Run with: ./scripts/test_image_signing_workflow.sh
 ################################################################################
 
-set -u
+set -euo pipefail
 
 WORKFLOW="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/gitops-promote.yml"
 failures=0
@@ -52,8 +52,10 @@ assert perms.get("attestations") == "write", perms
 }
 
 test_build_signs_pushed_digest() {
-    step_text build-and-stage | grep -q 'cosign sign --yes' \
-        && step_text build-and-stage | grep -q 'DIGEST_REF'
+    local steps
+    steps="$(step_text build-and-stage)"
+    grep -q 'cosign sign --yes' <<< "$steps" \
+        && grep -q 'DIGEST_REF' <<< "$steps"
 }
 
 test_build_generates_sbom_attestation() {
@@ -63,11 +65,15 @@ test_build_generates_sbom_attestation() {
 }
 
 test_build_attests_provenance() {
-    step_text build-and-stage | grep -q 'actions/attest-build-provenance'
+    local steps
+    steps="$(step_text build-and-stage)"
+    grep -q 'actions/attest-build-provenance' <<< "$steps"
 }
 
 test_signing_uses_built_digest() {
-    step_text build-and-stage | grep -q 'steps.build.outputs.digest'
+    local steps
+    steps="$(step_text build-and-stage)"
+    grep -q 'steps.build.outputs.digest' <<< "$steps"
 }
 
 test_promotion_verifies_signature_before_pr() {
@@ -82,8 +88,10 @@ assert verify < pr, (verify, pr)
 }
 
 test_verify_pins_workflow_identity() {
-    step_text promote-production | grep -q 'certificate-identity-regexp' \
-        && step_text promote-production | grep -q 'token.actions.githubusercontent.com'
+    local steps
+    steps="$(step_text promote-production)"
+    grep -q 'certificate-identity-regexp' <<< "$steps" \
+        && grep -q 'token.actions.githubusercontent.com' <<< "$steps"
 }
 
 check "workflow has id-token and attestations permissions" test_workflow_has_oidc_and_attestation_permissions

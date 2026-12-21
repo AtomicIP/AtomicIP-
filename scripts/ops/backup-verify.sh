@@ -50,6 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 newest_object() { # prefix -> "epoch key"
+  # shellcheck disable=SC2016 # awk program: $1/$2/$4 are awk fields, not shell expansions
   aws s3 ls "$1" --recursive | sort -k1,2 | tail -n1 \
     | awk '{ cmd = "date -u -d \"" $1 " " $2 "\" +%s"; cmd | getline t; close(cmd); print t, $4 }'
 }
@@ -92,8 +93,10 @@ else
 
   mkdir -p "$WORKDIR/pgdata"
   tar -xzf "$WORKDIR/backup/base.tar.gz" -C "$WORKDIR/pgdata"
-  [ -f "$WORKDIR/backup/pg_wal.tar.gz" ] && mkdir -p "$WORKDIR/pgdata/pg_wal" \
-    && tar -xzf "$WORKDIR/backup/pg_wal.tar.gz" -C "$WORKDIR/pgdata/pg_wal"
+  if [ -f "$WORKDIR/backup/pg_wal.tar.gz" ]; then
+    mkdir -p "$WORKDIR/pgdata/pg_wal"
+    tar -xzf "$WORKDIR/backup/pg_wal.tar.gz" -C "$WORKDIR/pgdata/pg_wal"
+  fi
   cp "$WORKDIR/backup/backup_manifest" "$WORKDIR/pgdata/" 2>/dev/null \
     || fail "$LATEST_BASE has no backup_manifest"
 
@@ -114,8 +117,8 @@ recovery_target_timeline = 'latest'
 recovery_target_action = 'promote'
 archive_mode = off
 CONF
-  sudo_chown() { docker run --rm -v "$WORKDIR/pgdata:/pgdata" "$PG_IMAGE" chown -R postgres:postgres /pgdata; }
-  sudo_chown
+  chown_pgdata() { docker run --rm -v "$WORKDIR/pgdata:/pgdata" "$PG_IMAGE" chown -R postgres:postgres /pgdata; }
+  chown_pgdata
 
   docker run -d --name "$CONTAINER" \
     -v "$WORKDIR/pgdata:/var/lib/postgresql/data" -v "$WORKDIR/wal:/wal:ro" \
@@ -137,6 +140,7 @@ CONF
   # 4. Validation -----------------------------------------------------------
   if [ ${#FAILURES[@]} -eq 0 ]; then
     q() { docker exec "$CONTAINER" psql -U postgres -d "${PGDATABASE:-atomicip}" -v ON_ERROR_STOP=1 -Atc "$1"; }
+    # shellcheck disable=SC2086 # EXPECTED_TABLES is intentionally a space-separated list
     for t in $EXPECTED_TABLES; do
       if [ "$(q "SELECT to_regclass('public.$t') IS NOT NULL")" != "t" ]; then
         fail "table $t missing from restored database"
@@ -147,7 +151,9 @@ CONF
     done
     # Last committed transaction in the restore approximates achieved RPO.
     last_xact=$(q "SELECT COALESCE(extract(epoch FROM pg_last_committed_xact_timestamp())::bigint, 0)" 2>/dev/null || echo 0)
-    [ "$last_xact" -gt 0 ] && METRICS[atomicip_backup_rpo_seconds]=$(( STARTED - last_xact ))
+    if [ "$last_xact" -gt 0 ]; then
+      METRICS[atomicip_backup_rpo_seconds]=$(( STARTED - last_xact ))
+    fi
 
     # Structural integrity of every btree index (catches silent corruption).
     q "CREATE EXTENSION IF NOT EXISTS amcheck" >/dev/null
@@ -160,13 +166,17 @@ CONF
       || fail "amcheck reported index corruption: $bad"
   fi
   # 5. RTO ------------------------------------------------------------------
-  [ "$RESTORE_SECONDS" -le "$RTO_TARGET_SECONDS" ] || fail "restore time ${RESTORE_SECONDS}s exceeds RTO ${RTO_TARGET_SECONDS}s"
+  if [ "$RESTORE_SECONDS" -gt "$RTO_TARGET_SECONDS" ]; then
+    fail "restore time ${RESTORE_SECONDS}s exceeds RTO ${RTO_TARGET_SECONDS}s"
+  fi
 fi
 
 # Audit log archive: newest object must decompress cleanly.
 AUDIT_KEY=$(newest_object "$BUCKET/audit/" | awk '{print $2}')
 if [ -n "$AUDIT_KEY" ]; then
-  aws s3 cp --only-show-errors "s3://$(echo "${BUCKET#s3://}" | cut -d/ -f1)/$AUDIT_KEY" "$WORKDIR/audit-sample"
+  # shellcheck disable=SC2001 # sed strips the bucket prefix and keeps the key path intact
+  AUDIT_URI="s3://$(echo "${BUCKET#s3://}" | cut -d/ -f1)/$AUDIT_KEY"
+  aws s3 cp --only-show-errors "$AUDIT_URI" "$WORKDIR/audit-sample"
   case "$AUDIT_KEY" in
     *.zst) zstd -t -q "$WORKDIR/audit-sample" || fail "audit archive $AUDIT_KEY is corrupt" ;;
     *.gz)  gzip -t "$WORKDIR/audit-sample"    || fail "audit archive $AUDIT_KEY is corrupt" ;;
@@ -175,11 +185,13 @@ fi
 
 # 6. Report -----------------------------------------------------------------
 TOTAL=$(( $(date +%s) - STARTED ))
-SUCCESS=$([ ${#FAILURES[@]} -eq 0 ] && echo 1 || echo 0)
+if [ ${#FAILURES[@]} -eq 0 ]; then SUCCESS=1; else SUCCESS=0; fi
 METRICS[atomicip_backup_verify_success]=$SUCCESS
 METRICS[atomicip_backup_verify_duration_seconds]=$TOTAL
 METRICS[atomicip_backup_verify_last_run_timestamp_seconds]=$(date +%s)
-[ "$SUCCESS" = 1 ] && METRICS[atomicip_backup_verify_last_success_timestamp_seconds]=$(date +%s)
+if [ "$SUCCESS" = 1 ]; then
+  METRICS[atomicip_backup_verify_last_success_timestamp_seconds]=$(date +%s)
+fi
 
 if [ -n "${PUSHGATEWAY_URL:-}" ]; then
   for k in "${!METRICS[@]}"; do printf '%s %s\n' "$k" "${METRICS[$k]}"; done \
@@ -187,11 +199,12 @@ if [ -n "${PUSHGATEWAY_URL:-}" ]; then
     || log "pushgateway unreachable"
 fi
 
+# shellcheck disable=SC2086 # FAILURES may legitimately be empty; jq then sees no positional args
 jq -n --arg base "${LATEST_BASE:-}" --argjson ok "$SUCCESS" --argjson total "$TOTAL" \
   --argjson restore "${RESTORE_SECONDS:-null}" --argjson rto "$RTO_TARGET_SECONDS" \
   --args '{base_backup:$base, success:($ok == 1), duration_seconds:$total,
            restore_seconds:$restore, rto_target_seconds:$rto, failures:$ARGS.positional}' \
-  "${FAILURES[@]}" > "${REPORT_OUT:-backup-verification.json}"
+  ${FAILURES[@]+"${FAILURES[@]}"} > "${REPORT_OUT:-backup-verification.json}"
 
 if [ "$SUCCESS" = 1 ]; then
   log "PASS: backup $LATEST_BASE restored in ${RESTORE_SECONDS:-?}s"

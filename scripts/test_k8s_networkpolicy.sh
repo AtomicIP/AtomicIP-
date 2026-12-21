@@ -10,7 +10,7 @@
 # Run with: ./scripts/test_k8s_networkpolicy.sh
 ################################################################################
 
-set -u
+set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)/deploy/k8s/base"
 POLICY_FILE="$BASE_DIR/networkpolicy.yaml"
@@ -36,6 +36,9 @@ print(json.dumps(docs))
 }
 
 assert_py() {
+    # The python snippet is passed as a positional argument and interpolated
+    # into the heredoc-free -c string; quoting is intentional here.
+    # shellcheck disable=SC2016
     python3 -c "
 import json, sys
 docs = json.load(sys.stdin)

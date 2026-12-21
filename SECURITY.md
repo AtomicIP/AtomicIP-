@@ -231,12 +231,14 @@ gitleaks detect --staged -v --exit-code 1
 
 ## Automated Security Scanning
 
-CI runs Gitleaks secret scanning and JavaScript tests with coverage enforcement.
-Rust dependency audits, coverage, and mutation checks are available as local gates;
-they are not currently part of the CI workflow.
+CI runs Gitleaks secret scanning, JavaScript tests with coverage enforcement, and
+an `npm audit` gate against `package-lock.json`. Rust dependency audits, coverage,
+and mutation checks are available as local gates; they are not currently part of
+the CI workflow.
 
 - **Security scanning** — Gitleaks runs in CI; see [Security Scanning](docs/security-scanning.md#security-scanning).
-- **Dependency vulnerability scanning** — cargo-audit and cargo-deny are available locally; see [Dependency Scanning](docs/security-scanning.md#dependency-scanning).
+- **Dependency vulnerability scanning** — CI runs `npm audit --audit-level=high --omit=dev` and fails the build on new high or critical findings in production dependencies; cargo-audit and cargo-deny are available locally. See [Dependency Scanning](docs/security-scanning.md#dependency-scanning).
+- **npm audit exceptions** — advisories that cannot be fixed (no patched version available, or the vulnerable code path is unreachable) require a documented exception before the gate can be waived. Follow the exception process in [Dependency Scanning](docs/security-scanning.md#dependency-scanning); exceptions are time-boxed, reviewed by the security team, and tracked in the security advisories.
 - **Code coverage enforcement** — JavaScript coverage is enforced in CI; see [Code Coverage](docs/security-scanning.md#code-coverage).
 - **Mutation testing** — run cargo-mutants locally; see [Mutation Testing](docs/security-scanning.md#mutation-testing).
 

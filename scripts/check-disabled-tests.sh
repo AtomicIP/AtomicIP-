@@ -31,11 +31,11 @@ while IFS= read -r entry; do
   line="${entry#*:}"
   line="${line%%:*}"
   next_line=$(sed -n "$((line + 1))p" "$file")
-  if echo "$next_line" | grep -qE '^\s*//\s*(#\[cfg\(test\)\]|mod\s)'; then
+  if printf '%s\n' "$next_line" | grep -qE '^\s*//\s*(#\[cfg\(test\)\]|mod\s)'; then
     echo "$file:$line: FIXME marker precedes a commented-out test module"
     found=1
   fi
-done < <(grep -rn --include='*.rs' -E '//\s*FIXME' "$TARGET_DIR")
+done < <(grep -rn --include='*.rs' -E '//\s*FIXME' "$TARGET_DIR" || true)
 
 # ---------------------------------------------------------------------------
 # Check 2: Newly added `#[ignore]` attributes without a linked issue
@@ -50,6 +50,7 @@ current_ignores=$(grep -rn --include='*.rs' -E '^\s*#\[ignore' "$TARGET_DIR" \
   | awk -F: '{print $1":"$2}' || true)
 
 # Load baseline (if present) into an associative array.
+# shellcheck disable=SC2034  # values are only tested for presence via ${baseline_set[$entry]:-}
 declare -A baseline_set=()
 if [ -f "$IGNORE_BASELINE" ]; then
   while IFS= read -r bline; do
@@ -69,25 +70,27 @@ while IFS= read -r entry; do
   line="${entry##*:}"
 
   # Skip if this ignore is part of the known baseline.
+  # shellcheck disable=SC2154  # baseline_set is populated above; the :- guard handles misses
   if [ -n "${baseline_set[$entry]:-}" ]; then
     continue
   fi
 
   # Look for a linked issue reference on the same line or the preceding line.
-  same_line=$(sed -n "${line}p" "$file")
+  same_line=$(sed -n "${line}p" "$file" || true)
   prev_line=""
   if [ "$line" -gt 1 ]; then
-    prev_line=$(sed -n "$((line - 1))p" "$file")
+    prev_line=$(sed -n "$((line - 1))p" "$file" || true)
   fi
 
-  if echo "$same_line" | grep -qE '(#|issue[[:space:]]*#[[:space:]]*)[0-9]+' \
-     || echo "$prev_line" | grep -qE '(#|issue[[:space:]]*#[[:space:]]*)[0-9]+'; then
+  if printf '%s\n' "$same_line" | grep -qE '(#|issue[[:space:]]*#[[:space:]]*)[0-9]+' \
+     || printf '%s\n' "$prev_line" | grep -qE '(#|issue[[:space:]]*#[[:space:]]*)[0-9]+'; then
     continue
   fi
 
   echo "$file:$line: new #[ignore] attribute without a linked issue reference"
   found=1
 done <<< "$current_ignores"
+# shellcheck disable=SC2317  # reached normally; kept for clarity of the exit path
 
 if [ "$found" -eq 1 ]; then
   exit 1

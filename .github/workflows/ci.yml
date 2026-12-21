@@ -52,12 +52,20 @@ jobs:
         # Rejects tag or branch pins for third-party actions. See scripts/check-action-pins.sh.
         run: ./scripts/check-action-pins.sh
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+      - name: Install Rust toolchain (pinned in rust-toolchain.toml)
+        # #1568: The authoritative compiler version and targets live in
+        # rust-toolchain.toml at the repository root. No `toolchain` input is
+        # passed here so rustup reads that file; update the pin there (see
+        # CONTRIBUTING.md) rather than in this workflow.
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          # #1569: Read the Node version from .nvmrc so CI and contributors
+          # use the same runtime.
+          node-version-file: '.nvmrc'
           cache: 'npm'
+=======
 
       - uses: actions/cache@v5
         with:
@@ -107,6 +115,12 @@ jobs:
             exit 1
           fi
           echo "FIXME merge-conflict gate: $COUNT/$BASELINE — OK"
+
+      - name: Audit npm dependencies (#1570)
+        # Fails the build on new high or critical advisories in production
+        # dependencies. See SECURITY.md for the exception process for
+        # unfixable advisories.
+        run: npm audit --audit-level=high --omit=dev
 
       - name: Lint (JS)
         run: npm run lint
@@ -166,3 +180,25 @@ jobs:
           files: ./coverage/lcov.info
           flags: javascript
           fail_ci_if_error: false
+
+  shellcheck:
+    # #1571: Lint every shell script under scripts/ and scripts/ops/.
+    # This job is required for merge via branch protection.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Run shellcheck on all shell scripts
+        run: |
+          mapfile -d '' files < <(find scripts -type f -name '*.sh' -print0)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No shell scripts found under scripts/." >&2
+            exit 1
+          fi
+          echo "Linting ${#files[@]} shell script(s)..."
+          shellcheck "${files[@]}"

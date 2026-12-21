@@ -80,6 +80,7 @@ monitor_and_rollback() {
                 pct=$(echo "scale=2; $error_rate * 100" | bc)
                 log "Error rate: ${pct}% ($errors / $requests)"
 
+                # shellcheck disable=SC2317 # bc output is a numeric string; the || fallback keeps the check safe if bc is missing
                 if (( $(echo "$error_rate > $ERROR_THRESHOLD" | bc -l 2>/dev/null || echo "0") )); then
                     warn "Error rate ${pct}% exceeds threshold $(echo "$ERROR_THRESHOLD * 100" | bc)%"
                     perform_rollback
@@ -99,7 +100,8 @@ monitor_and_rollback() {
 main() {
     parse_args "$@"
     log "=== Rollback Monitor ==="
-    check_active_slot
+    # shellcheck disable=SC2317 # check_active_slot returns 1 when no symlink exists; we warn and continue monitoring
+    check_active_slot || true
     monitor_and_rollback
 }
 

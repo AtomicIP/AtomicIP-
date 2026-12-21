@@ -12,7 +12,7 @@
 # Exit: 0 admin is set, 1 admin is missing or the check could not run
 ################################################################################
 
-set -u
+set -euo pipefail
 
 CONTRACT_ID="${1:-}"
 NETWORK="${2:-}"
@@ -33,14 +33,18 @@ deployer_address="$(stellar keys address deployer 2>/dev/null)" || {
 }
 
 # Simulation only. Capture output and status separately.
-output="$(stellar contract invoke \
+# shellcheck disable=SC2310 # the non-zero status is captured below and handled explicitly
+if output="$(stellar contract invoke \
     --id "$CONTRACT_ID" \
     --source deployer \
     --network "$NETWORK" \
     --send=no \
     -- initialize \
-    --admin "$deployer_address" 2>&1)"
-status=$?
+    --admin "$deployer_address" 2>&1)"; then
+    status=0
+else
+    status=$?
+fi
 
 if [[ $status -eq 0 ]]; then
     echo "FAIL: IP Registry $CONTRACT_ID accepted initialize; admin is not set" >&2

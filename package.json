@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Atomic Patent - Decentralized IP Registry on Stellar Soroban",
   "private": true,
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "test": "jest",
     "test:watch": "jest --watch",

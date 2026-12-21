@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 source "$HOME/.cargo/env" 2>/dev/null || true
 
 # #931: Verify that all declared test modules in both contracts are actually run.

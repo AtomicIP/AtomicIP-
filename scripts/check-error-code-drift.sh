@@ -47,8 +47,10 @@ compare_errors() {
 
     echo "=== Checking $contract_name error codes ===" >&2
 
-    local contract_codes=$(echo "$contract_errors" | cut -d'=' -f2 | sort -n | tr '\n' ' ')
-    local documented_codes=$(echo "$documented_errors" | cut -d'=' -f2 | sort -n | tr '\n' ' ')
+    local contract_codes
+    local documented_codes
+    contract_codes=$(echo "$contract_errors" | cut -d'=' -f2 | sort -n | tr '\n' ' ')
+    documented_codes=$(echo "$documented_errors" | cut -d'=' -f2 | sort -n | tr '\n' ' ')
 
     if [ "$contract_codes" != "$documented_codes" ]; then
         echo -e "${RED}✗ DRIFT DETECTED in $contract_name error codes!${NC}" >&2
@@ -104,7 +106,7 @@ main() {
 
     echo ""
 
-    if [ $DRIFT_FOUND -eq 0 ]; then
+    if [ "$DRIFT_FOUND" -eq 0 ]; then
         echo -e "${GREEN}✓ All error codes are synchronized${NC}" >&2
         return 0
     else

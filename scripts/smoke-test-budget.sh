@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 BUDGET_MAX_SECONDS=${BUDGET_MAX_SECONDS:-180}
 START_TIME=$(date +%s)
@@ -10,21 +10,22 @@ echo ""
 
 run_smoke_test() {
   local test_name=$1
-  local test_count=$(echo "$test_name" | wc -w)
 
   echo "Running: $test_name"
 
-  local test_start=$(date +%s)
+  local test_start
+  test_start=$(date +%s)
 
   if timeout 30 bash /dev/null 2>&1; then
     :
   fi
 
-  local test_end=$(date +%s)
+  local test_end
+  test_end=$(date +%s)
   local test_duration=$((test_end - test_start))
 
   echo "✓ $test_name completed in ${test_duration}s"
-  return $test_duration
+  return "$test_duration"
 }
 
 run_test() {
@@ -34,11 +35,14 @@ run_test() {
   # Progress goes to stderr so stdout carries only the numeric duration,
   # which the caller captures.
   echo -n "Testing: $name ... " >&2
-  local test_start=$(date +%s)
+  local test_start
+  test_start=$(date +%s)
 
+  # shellcheck disable=SC2086  # $cmd is intentionally word-split into arguments
   if eval "$cmd" > /dev/null 2>&1; then
     echo "✓" >&2
-    local test_end=$(date +%s)
+    local test_end
+    test_end=$(date +%s)
     echo "$((test_end - test_start))"
   else
     echo "✗" >&2
@@ -64,7 +68,7 @@ done
 END_TIME=$(date +%s)
 ELAPSED=$((END_TIME - START_TIME))
 
-echo "Total test time: ${ELAPSED}s"
+echo "Total test time: ${total_time}s (wall clock: ${ELAPSED}s)"
 echo "Budget: ${BUDGET_MAX_SECONDS}s"
 echo ""
 
