@@ -46,6 +46,12 @@ mod benchmarks;
 mod snapshot_tests;
 
 #[cfg(test)]
+mod snapshot_pagination_tests;
+
+#[cfg(test)]
+mod category_quota_tests;
+
+#[cfg(test)]
 mod differential_tests;
 
 #[cfg(test)]
@@ -312,6 +318,12 @@ pub enum ContractError {
     CommitmentHashConflict = 90,
     /// #1507: `set_pow_difficulty` value is outside `[MIN_POW_DIFFICULTY, MAX_POW_DIFFICULTY]`.
     PowDifficultyOutOfBounds = 91,
+    /// #1502: `take_commitment_snapshot` page size is zero or above `MAX_SNAPSHOT_PAGE_SIZE`.
+    InvalidSnapshotLimit = 94,
+    /// #1502: `start_ip_id` does not match the resume cursor of the snapshot in progress.
+    SnapshotCursorMismatch = 95,
+    /// #1503: The caller already has as many registered category paths as the quota allows.
+    CategoryQuotaExceeded = 96,
 }
 // ── TTL ───────────────────────────────────────────────────────────────────────
 
@@ -411,6 +423,10 @@ const SHARD_MIGRATION_BATCH: u32 = 64;
 /// Issue #459: Maximum allowed category hierarchy depth.
 /// Supports paths like "Software/Cryptography/ZK-Proofs/DLV/AXIOM" (depth 5).
 pub const MAX_CATEGORY_DEPTH: u32 = 10;
+
+/// #1503: Default cap on distinct category paths one caller may register.
+/// The admin can change it with `set_category_quota`.
+pub const DEFAULT_CATEGORY_QUOTA: u32 = 100;
 
 /// #1161: Maximum commitment hashes accepted by one `batch_commit_ip` call.
 pub const MAX_BATCH_COMMIT: u32 = 100;
@@ -579,6 +595,9 @@ pub enum DataKey {
     // Issue #1071: Non-existence proof accumulator snapshots
     MerkleSnapshot(u64),          // maps snapshot_id -> MerkleSnapshotRecord (timestamp + root)
     NextSnapshotId,               // monotonic snapshot counter
+    PendingSnapshot,              // #1502: the paginated snapshot in progress (at most one)
+    CategoryCount(Address),       // #1503: distinct category paths first registered by this caller
+    CategoryQuota,                // #1503: admin-set cap on category paths per caller
     // Issue #1072: Hierarchical access control delegation
     AccessDelegation(u64, Address), // maps (ip_id, delegate) -> AccessDelegation record
     AccessDelegationList(u64),    // maps ip_id -> Vec<Address> of all delegates
@@ -1051,6 +1070,47 @@ pub struct MerkleSnapshotRecord {
     pub commitment_count: u32,
     /// Highest IP ID covered by this snapshot (IDs are monotonic).
     pub max_ip_id: u64,
+}
+
+/// #1502: Maximum number of IP records one `take_commitment_snapshot` call may read.
+///
+/// Soroban applies a per-transaction footprint cap of 100 ledger entries (reads
+/// plus writes) and 50 written entries on mainnet. A page reads `limit` records and
+/// also touches about 4 bookkeeping entries, so 90 keeps every call under 100.
+/// See docs/soroban-resource-limits.md.
+pub const MAX_SNAPSHOT_PAGE_SIZE: u32 = 90;
+
+/// #1502: Result of one `take_commitment_snapshot` call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotPage {
+    /// ID the snapshot will have (or has, once `finalized` is true).
+    pub snapshot_id: u64,
+    /// Resume cursor: pass as `start_ip_id` to the next call. Meaningless once finalized.
+    pub next_start_ip_id: u64,
+    /// True on the page that wrote the `MerkleSnapshotRecord`.
+    pub finalized: bool,
+}
+
+/// #1502: Streaming Merkle accumulator for a snapshot that spans several calls.
+///
+/// `slots[l]` holds an unpaired node at tree level `l` when bit `l` of `occupied`
+/// is set. This is a binary counter over the leaves, so the state never holds
+/// more than 64 hashes regardless of how many IPs are registered.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSnapshotState {
+    pub snapshot_id: u64,
+    /// Ledger timestamp of the first page, recorded on the final snapshot.
+    pub timestamp: u64,
+    /// Highest IP ID covered, frozen when the snapshot began.
+    pub max_ip_id: u64,
+    /// Next IP ID to scan (resume cursor).
+    pub next_ip_id: u64,
+    /// Number of commitment hashes absorbed so far.
+    pub leaf_count: u64,
+    pub occupied: u64,
+    pub slots: Vec<BytesN<32>>,
 }
 
 /// A proof that `data_hash` was not committed before `claimed_before`.
@@ -7889,14 +7949,26 @@ impl IpRegistry {
     /// computes `sha256(path)` as the category hash, counts segments to determine
     /// depth, and persists the depth for subsequent validation.
     ///
+    /// #1503: The caller must authorize the call and is charged for each new path.
+    /// Each distinct path first registered by a caller counts once toward that
+    /// caller's quota (see `set_category_quota`). Re-registering an existing path
+    /// is a no-op for the quota, and the path keeps its original registrant.
+    ///
     /// # Panics
     ///
     /// Panics with `InvalidCategoryDepth` if the depth exceeds `MAX_CATEGORY_DEPTH`.
+    /// Panics with `CategoryQuotaExceeded` if the caller is at its quota and the path is new.
     ///
     /// # Returns
     ///
     /// The 32-byte category hash derived from the path.
-    pub fn register_category_path(env: Env, path: soroban_sdk::Bytes) -> BytesN<32> {
+    pub fn register_category_path(
+        env: Env,
+        caller: Address,
+        path: soroban_sdk::Bytes,
+    ) -> BytesN<32> {
+        caller.require_auth();
+
         let category_hash: BytesN<32> = env.crypto().sha256(&path).into();
 
         let mut depth: u32 = 1;
@@ -7912,6 +7984,24 @@ impl IpRegistry {
             panic_with_error!(&env, ContractError::InvalidCategoryDepth);
         }
 
+        // #1503: Only new paths cost the caller quota. The depth check runs first, so
+        // a rejected path never consumes quota.
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::CategoryDepth(category_hash.clone()))
+        {
+            let count_key = DataKey::CategoryCount(caller.clone());
+            let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+            if count >= Self::category_quota(&env) {
+                panic_with_error!(&env, ContractError::CategoryQuotaExceeded);
+            }
+            env.storage().persistent().set(&count_key, &(count + 1));
+            env.storage()
+                .persistent()
+                .extend_ttl(&count_key, LEDGER_BUMP, LEDGER_BUMP);
+        }
+
         env.storage()
             .persistent()
             .set(&DataKey::CategoryDepth(category_hash.clone()), &depth);
@@ -7925,6 +8015,42 @@ impl IpRegistry {
             .publish((symbol_short!("cat_reg"),), (category_hash.clone(), depth));
 
         category_hash
+    }
+
+    /// #1503: Admin: set the maximum number of distinct category paths one caller may register.
+    ///
+    /// A quota of 0 stops every caller from registering new paths. Existing paths are unaffected.
+    pub fn set_category_quota(env: Env, quota: u32) {
+        let admin = Self::require_admin(&env);
+        admin.require_auth();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::CategoryQuota, &quota);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::CategoryQuota, LEDGER_BUMP, LEDGER_BUMP);
+    }
+
+    /// #1503: Current per-caller category quota (`DEFAULT_CATEGORY_QUOTA` until the admin sets one).
+    pub fn get_category_quota(env: Env) -> u32 {
+        Self::category_quota(&env)
+    }
+
+    /// #1503: Number of distinct category paths `caller` has registered.
+    pub fn get_category_count(env: Env, caller: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CategoryCount(caller))
+            .unwrap_or(0)
+    }
+
+    /// #1503: Stored quota, or the default when none is set.
+    fn category_quota(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CategoryQuota)
+            .unwrap_or(DEFAULT_CATEGORY_QUOTA)
     }
 
     /// Validate a category hash.
@@ -9362,67 +9488,126 @@ impl IpRegistry {
 
     /// Take an accumulated Merkle snapshot of every commitment hash registered so far.
     ///
-    /// Anyone can call this to anchor the current state of the commitment set.
-    /// Non-existence proofs reference a snapshot to claim "this data_hash was not
-    /// in the commitment set at snapshot time".
+    /// #1502: The snapshot is built over several calls so that no single call
+    /// reads the whole registry. Each call scans at most `limit` IP records
+    /// starting at `start_ip_id`:
     ///
-    /// # Returns
+    /// 1. The first call passes `start_ip_id = 1`. It fixes the set of IPs the
+    ///    snapshot covers (IDs `1..=max_ip_id`, read once), so registrations made
+    ///    while the snapshot is in progress are not included.
+    /// 2. Each call returns `next_start_ip_id`. Pass it to the following call.
+    /// 3. The call that scans past `max_ip_id` finalizes the snapshot: it writes
+    ///    the `MerkleSnapshotRecord`, advances the snapshot counter and returns
+    ///    `finalized = true`.
     ///
-    /// The snapshot ID assigned to this snapshot.
-    pub fn take_commitment_snapshot(env: Env) -> u64 {
+    /// The root is identical to the one-shot construction, so non-existence
+    /// proofs issued before this change still verify. Only one snapshot can be in
+    /// progress at a time. Once it finalizes, the next snapshot starts at ID 1.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `InvalidSnapshotLimit` if `limit` is 0 or exceeds
+    /// `MAX_SNAPSHOT_PAGE_SIZE`.
+    /// Panics with `SnapshotCursorMismatch` if `start_ip_id` is not the resume
+    /// cursor of the snapshot in progress, or is not 1 when none is in progress.
+    pub fn take_commitment_snapshot(env: Env, start_ip_id: u64, limit: u32) -> SnapshotPage {
+        if limit == 0 || limit > MAX_SNAPSHOT_PAGE_SIZE {
+            panic_with_error!(&env, ContractError::InvalidSnapshotLimit);
+        }
         // #1514: rate-limit snapshots so anyone cannot grow storage without bound.
+        // The cooldown is checked when a snapshot starts; `LastSnapshotLedger` is
+        // recorded when it finalizes.
         let now_ledger = env.ledger().sequence();
-        let cooldown = Self::snapshot_cooldown_ledgers(&env);
-        if let Some(last) = env
+
+        let mut state: PendingSnapshotState = match env
             .storage()
             .persistent()
-            .get::<_, u32>(&DataKey::LastSnapshotLedger)
+            .get::<_, PendingSnapshotState>(&DataKey::PendingSnapshot)
         {
-            if now_ledger.saturating_sub(last) < cooldown {
-                env.panic_with_error(Error::from_contract_error(
-                    ContractError::SnapshotCooldownActive as u32,
-                ));
+            Some(pending) => {
+                if start_ip_id != pending.next_ip_id {
+                    panic_with_error!(&env, ContractError::SnapshotCursorMismatch);
+                }
+                pending
             }
-        }
-
-        let snapshot_id: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::NextSnapshotId)
-            .unwrap_or(1);
-
-        let next_ip_id: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::NextId)
-            .unwrap_or(1);
-        let max_ip_id = next_ip_id.saturating_sub(1);
-
-        // Accumulate every registered commitment hash (in ID order) into a binary Merkle tree
-        let mut hashes: Vec<BytesN<32>> = Vec::new(&env);
-        for ip_id in 1..=max_ip_id {
-            if let Some(rec) = env
-                .storage()
-                .persistent()
-                .get::<_, IpRecord>(&DataKey::IpRecord(ip_id))
-            {
-                hashes.push_back(rec.commitment_hash);
+            None => {
+                if start_ip_id != 1 {
+                    panic_with_error!(&env, ContractError::SnapshotCursorMismatch);
+                }
+                let cooldown = Self::snapshot_cooldown_ledgers(&env);
+                if let Some(last) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, u32>(&DataKey::LastSnapshotLedger)
+                {
+                    if now_ledger.saturating_sub(last) < cooldown {
+                        panic_with_error!(&env, ContractError::SnapshotCooldownActive);
+                    }
+                }
+                let snapshot_id: u64 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::NextSnapshotId)
+                    .unwrap_or(1);
+                let next_ip_id: u64 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::NextId)
+                    .unwrap_or(1);
+                PendingSnapshotState {
+                    snapshot_id,
+                    timestamp: env.ledger().timestamp(),
+                    max_ip_id: next_ip_id.saturating_sub(1),
+                    next_ip_id: 1,
+                    leaf_count: 0,
+                    occupied: 0,
+                    slots: Vec::new(&env),
+                }
             }
-        }
-        let commitment_count = hashes.len();
-        let merkle_root = if hashes.is_empty() {
-            BytesN::from_array(&env, &[0u8; 32])
-        } else {
-            Self::compute_merkle_root(&env, &hashes)
         };
-        let timestamp = env.ledger().timestamp();
 
+        if state.next_ip_id <= state.max_ip_id {
+            let last = state
+                .max_ip_id
+                .min(state.next_ip_id.saturating_add(u64::from(limit) - 1));
+            for ip_id in state.next_ip_id..=last {
+                if let Some(rec) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, IpRecord>(&DataKey::IpRecord(ip_id))
+                {
+                    Self::frontier_push(&env, &mut state, rec.commitment_hash);
+                }
+            }
+            state.next_ip_id = last + 1;
+        }
+
+        if state.next_ip_id <= state.max_ip_id {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PendingSnapshot, &state);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PendingSnapshot,
+                LEDGER_BUMP,
+                LEDGER_BUMP,
+            );
+            return SnapshotPage {
+                snapshot_id: state.snapshot_id,
+                next_start_ip_id: state.next_ip_id,
+                finalized: false,
+            };
+        }
+
+        let merkle_root = Self::frontier_root(&env, &state);
+        let commitment_count =
+            u32::try_from(state.leaf_count).expect("commitment count exceeds u32");
+        let snapshot_id = state.snapshot_id;
         let snapshot = MerkleSnapshotRecord {
             snapshot_id,
             merkle_root: merkle_root.clone(),
-            timestamp,
+            timestamp: state.timestamp,
             commitment_count,
-            max_ip_id,
+            max_ip_id: state.max_ip_id,
         };
 
         env.storage()
@@ -9448,12 +9633,93 @@ impl IpRegistry {
             .persistent()
             .extend_ttl(&DataKey::LastSnapshotLedger, LEDGER_BUMP, LEDGER_BUMP);
 
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingSnapshot);
+
         env.events().publish(
             (symbol_short!("snap_new"), snapshot_id),
-            (merkle_root, timestamp, commitment_count),
+            (merkle_root, state.timestamp, commitment_count),
         );
 
-        snapshot_id
+        SnapshotPage {
+            snapshot_id,
+            next_start_ip_id: state.next_ip_id,
+            finalized: true,
+        }
+    }
+
+    /// #1502: Hash of an ordered pair. Matches one parent step of `compute_merkle_root`.
+    fn merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let mut combined = soroban_sdk::Bytes::new(env);
+        combined.append(&left.clone().into());
+        combined.append(&right.clone().into());
+        env.crypto().sha256(&combined).into()
+    }
+
+    /// #1502: Absorb one leaf into the binary-counter frontier.
+    fn frontier_push(env: &Env, state: &mut PendingSnapshotState, leaf: BytesN<32>) {
+        let mut carry = leaf;
+        let mut level: u32 = 0;
+        loop {
+            let bit = 1u64 << level;
+            if state.occupied & bit != 0 {
+                // A left sibling is waiting at this level: combine and move up.
+                let left = state.slots.get(level).unwrap();
+                carry = Self::merkle_pair(env, &left, &carry);
+                state.occupied &= !bit;
+                level += 1;
+            } else {
+                while state.slots.len() <= level {
+                    state
+                        .slots
+                        .push_back(BytesN::from_array(env, &[0u8; 32]));
+                }
+                state.slots.set(level, carry);
+                state.occupied |= bit;
+                break;
+            }
+        }
+        state.leaf_count += 1;
+    }
+
+    /// #1502: Root over the absorbed leaves, identical to `compute_merkle_root`.
+    ///
+    /// Walks the levels bottom-up. `carry` is the node appended at the current level
+    /// by the level below it. An unpaired last node is paired with itself, as in
+    /// `compute_merkle_root`.
+    fn frontier_root(env: &Env, state: &PendingSnapshotState) -> BytesN<32> {
+        if state.leaf_count == 0 {
+            return BytesN::from_array(env, &[0u8; 32]);
+        }
+
+        let mut carry: Option<BytesN<32>> = None;
+        let mut size: u64 = state.leaf_count;
+        let mut level: u32 = 0;
+        loop {
+            let bit = 1u64 << level;
+            let pending = if state.occupied & bit != 0 {
+                state.slots.get(level)
+            } else {
+                None
+            };
+
+            if size == 1 {
+                return carry
+                    .or(pending)
+                    .expect("frontier holds the root at the top level");
+            }
+
+            carry = match (carry, pending) {
+                (Some(c), Some(p)) => Some(Self::merkle_pair(env, &p, &c)),
+                (Some(c), None) => Some(Self::merkle_pair(env, &c, &c)),
+                (None, Some(p)) => Some(Self::merkle_pair(env, &p, &p)),
+                (None, None) => None,
+            };
+
+            size = size.div_ceil(2);
+            level += 1;
+        }
     }
 
     /// Generate a proof that `data_hash` was not committed before `timestamp`.
@@ -11307,7 +11573,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let expected: BytesN<32> = env.crypto().sha256(&path).into();
         assert_eq!(cat_hash, expected);
@@ -11322,7 +11588,7 @@ mod tests {
 
         // 10 levels: MAX_CATEGORY_DEPTH
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h/i/j");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         assert_ne!(cat_hash, BytesN::from_array(&env, &[0u8; 32]));
     }
 
@@ -11336,7 +11602,7 @@ mod tests {
 
         // 11 levels: exceeds MAX_CATEGORY_DEPTH (10)
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h/i/j/k");
-        client.register_category_path(&path);
+        client.register_category_path(&Address::generate(&env), &path);
     }
 
     #[test]
@@ -11347,7 +11613,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"patents");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         assert_ne!(cat_hash, BytesN::from_array(&env, &[0u8; 32]));
     }
 
@@ -11364,11 +11630,11 @@ mod tests {
         let p4 = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV");
         let p5 = soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV/AXIOM");
 
-        let h1 = client.register_category_path(&p1);
-        client.register_category_path(&p2);
-        client.register_category_path(&p3);
-        client.register_category_path(&p4);
-        let h5 = client.register_category_path(&p5);
+        let h1 = client.register_category_path(&Address::generate(&env), &p1);
+        client.register_category_path(&Address::generate(&env), &p2);
+        client.register_category_path(&Address::generate(&env), &p3);
+        client.register_category_path(&Address::generate(&env), &p4);
+        let h5 = client.register_category_path(&Address::generate(&env), &p5);
 
         let expected1: BytesN<32> = env.crypto().sha256(&p1).into();
         let expected5: BytesN<32> = env.crypto().sha256(&p5).into();
@@ -11384,7 +11650,7 @@ mod tests {
         let client = IpRegistryClient::new(&env, &contract_id);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"Software");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         client.validate_category(&cat_hash); // should not panic
     }
 
@@ -11425,7 +11691,7 @@ mod tests {
         // Register a 5-level deep category
         let path =
             soroban_sdk::Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs/DLV/AXIOM");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         // Commit IP and assign to deep category
         let ip_hash = BytesN::from_array(&env, &[0x99u8; 32]);
@@ -11447,7 +11713,7 @@ mod tests {
 
         // Register an 8-level deep category
         let path = soroban_sdk::Bytes::from_slice(&env, b"a/b/c/d/e/f/g/h");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let ip_hash = BytesN::from_array(&env, &[0x88u8; 32]);
         let ip_id = client.commit_ip(&owner, &ip_hash, &0u32);
@@ -11467,7 +11733,7 @@ mod tests {
 
         // Register 5-level category and assign multiple IPs
         let path = soroban_sdk::Bytes::from_slice(&env, b"Research/AI/ML/NLP/Transformers");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let id1 = client.commit_ip(&owner, &BytesN::from_array(&env, &[0x01u8; 32]), &0u32);
         let id2 = client.commit_ip(&owner, &BytesN::from_array(&env, &[0x02u8; 32]), &0u32);
@@ -11534,7 +11800,7 @@ mod tests {
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"TestCategory");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
         client.assign_ip_to_category(&ip_id, &cat_hash);
 
         let ids = client.list_ip_by_category(&owner, &cat_hash);
@@ -11557,8 +11823,8 @@ mod tests {
 
         let p1 = soroban_sdk::Bytes::from_slice(&env, b"CategoryOne");
         let p2 = soroban_sdk::Bytes::from_slice(&env, b"CategoryTwo");
-        let cat1 = client.register_category_path(&p1);
-        let cat2 = client.register_category_path(&p2);
+        let cat1 = client.register_category_path(&Address::generate(&env), &p1);
+        let cat2 = client.register_category_path(&Address::generate(&env), &p2);
 
         client.assign_ip_to_category(&id1, &cat1);
         client.assign_ip_to_category(&id2, &cat2);
@@ -11579,7 +11845,7 @@ mod tests {
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"NoDupCategory");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         client.assign_ip_to_category(&ip_id, &cat_hash);
         client.assign_ip_to_category(&ip_id, &cat_hash); // duplicate call
@@ -11597,7 +11863,7 @@ mod tests {
         let owner = Address::generate(&env);
 
         let path = soroban_sdk::Bytes::from_slice(&env, b"EmptyCat");
-        let cat_hash = client.register_category_path(&path);
+        let cat_hash = client.register_category_path(&Address::generate(&env), &path);
 
         let ids = client.list_ip_by_category(&owner, &cat_hash);
         assert_eq!(ids.len(), 0);
@@ -12397,8 +12663,8 @@ mod tests {
         let hash = BytesN::from_array(&env, &[0xE1u8; 32]);
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
-        let cat_a = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryA"));
-        let cat_b = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryB"));
+        let cat_a = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryA"));
+        let cat_b = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CategoryB"));
 
         // Assign to cat_a first.
         client.assign_ip_to_category(&ip_id, &cat_a);
@@ -12427,9 +12693,9 @@ mod tests {
         let hash = BytesN::from_array(&env, &[0xE2u8; 32]);
         let ip_id = client.commit_ip(&owner, &hash, &0u32);
 
-        let cat_a = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatA2xxxx"));
-        let cat_b = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatB2xxxx"));
-        let cat_c = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/CatC2xxxx"));
+        let cat_a = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatA2xxxx"));
+        let cat_b = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatB2xxxx"));
+        let cat_c = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/CatC2xxxx"));
 
         client.assign_ip_to_category(&ip_id, &cat_a);
         client.move_ip_category(&ip_id, &cat_a, &cat_b);
@@ -12460,8 +12726,8 @@ mod tests {
         let id1 = client.commit_ip(&owner, &hash1, &0u32);
         let id2 = client.commit_ip(&owner, &hash2, &0u32);
 
-        let cat_from = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat1"));
-        let cat_into = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat1"));
+        let cat_from = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat1"));
+        let cat_into = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat1"));
 
         client.assign_ip_to_category(&id1, &cat_from);
         client.assign_ip_to_category(&id2, &cat_from);
@@ -12496,8 +12762,8 @@ mod tests {
         let id1 = client.commit_ip(&owner, &hash1, &0u32);
         let id2 = client.commit_ip(&owner, &hash2, &0u32);
 
-        let cat_from = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat2x"));
-        let cat_into = client.register_category_path(&soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat2x"));
+        let cat_from = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/FromCat2x"));
+        let cat_into = client.register_category_path(&Address::generate(&env), &soroban_sdk::Bytes::from_slice(&env, b"Software/IntoCat2x"));
 
         // id1 is in both categories before merge.
         client.assign_ip_to_category(&id1, &cat_from);
