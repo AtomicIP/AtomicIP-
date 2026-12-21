@@ -115,22 +115,33 @@ function updateRefundStatus(refund, status, options = {}) {
   };
 }
 
+// Stellar amounts have at most 7 decimal places (stroops), so amounts are
+// carried as integer stroops while summing. Binary floats cannot represent
+// most decimal amounts exactly (0.1 + 0.2 = 0.30000000000000004).
+const AMOUNT_MINOR_UNIT_SCALE = 10_000_000;
+
+function toMinorUnits(amount) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0)
+  {throw new RangeError('refund amount must be a non-negative finite number.');}
+  return Math.round(amount * AMOUNT_MINOR_UNIT_SCALE);
+}
+
 function summarizeRefunds(refunds) {
-  if (!Array.isArray(refunds)) {
-    throw new TypeError('refunds must be an array.');
-  }
-  const byStatus = Object.fromEntries(
-    Object.values(REFUND_STATUSES).map((status) => [status, 0])
-  );
+  if (!Array.isArray(refunds)) {throw new TypeError('refunds must be an array.');}
+  const byStatus = Object.fromEntries(Object.values(REFUND_STATUSES).map((status) => [status, 0]));
+  let totalMinor = 0;
   for (const refund of refunds) {
     if (!Object.prototype.hasOwnProperty.call(byStatus, refund.status)) {
       throw new TypeError(`Unknown refund status '${refund.status}'.`);
     }
     byStatus[refund.status] += 1;
+    totalMinor += toMinorUnits(refund.amount);
+    if (!Number.isSafeInteger(totalMinor))
+    {throw new RangeError('refund total exceeds the safe integer range.');}
   }
   return {
     count: refunds.length,
-    totalAmount: refunds.reduce((sum, refund) => sum + refund.amount, 0),
+    totalAmount: totalMinor / AMOUNT_MINOR_UNIT_SCALE,
     byStatus
   };
 }

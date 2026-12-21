@@ -40,6 +40,20 @@ describe("validateRoyaltyConfig", () => {
   });
 });
 
+describe("validateRoyaltyConfig shareBps types (#1434)", () => {
+  test("rejects a string shareBps that would concatenate", () => {
+    const config = { assetId: "a", rateBps: 100, beneficiaries: [{ id: "x", shareBps: "10000" }] };
+    expect(() => calculateRoyalty(config, 1000)).toThrow(TypeError);
+  });
+
+  test("rejects non-integer and out-of-range shares", () => {
+    const make = (shareBps) => ({ assetId: "a", rateBps: 100, beneficiaries: [{ id: "x", shareBps }] });
+    expect(() => calculateRoyalty(make(10_000.5), 1000)).toThrow(TypeError);
+    expect(() => calculateRoyalty(make(-1), 1000)).toThrow(RangeError);
+    expect(() => calculateRoyalty(make(undefined), 1000)).toThrow(TypeError);
+  });
+});
+
 describe("calculateRoyalty", () => {
   test("calculates correct totalRoyalty and sellerProceeds", () => {
     const result = calculateRoyalty(singleBeneficiary(), 10_000);
@@ -86,6 +100,26 @@ describe("recordRoyaltyEvent", () => {
   test("throws on missing swapId", () => {
     expect(() => recordRoyaltyEvent([], "", calculateRoyalty(singleBeneficiary(), 1000))).toThrow(TypeError);
   });
+
+  test("recording the same sale twice leaves one set of entries (#1435)", () => {
+    const ledger = [];
+    const calc = calculateRoyalty(multiConfig(), 5_000);
+    const first = recordRoyaltyEvent(ledger, "swap-1", calc);
+    const second = recordRoyaltyEvent(ledger, "swap-1", calc);
+    expect(ledger).toHaveLength(2);
+    expect(second.map((e) => e.entryId)).toEqual(first.map((e) => e.entryId));
+
+    const { paid, totalPaid } = processPayouts(ledger, "creator-1");
+    expect(paid).toHaveLength(1);
+    expect(totalPaid).toBe(calc.payouts[0].amount);
+  });
+
+  test("a different asset in the same swap is still recorded", () => {
+    const ledger = [];
+    recordRoyaltyEvent(ledger, "swap-1", calculateRoyalty(multiConfig(), 5_000));
+    recordRoyaltyEvent(ledger, "swap-1", calculateRoyalty({ ...singleBeneficiary(), assetId: "asset-9" }, 5_000));
+    expect(ledger).toHaveLength(3);
+  });
 });
 
 describe("processPayouts", () => {
@@ -104,6 +138,29 @@ describe("processPayouts", () => {
     recordRoyaltyEvent(ledger, "swap-2", calculateRoyalty(singleBeneficiary(), 10_000));
     const { paid } = processPayouts(ledger, "creator-1", { maxAmount: 1_500 });
     expect(paid).toHaveLength(1);
+  });
+
+  test("maxAmount is a cumulative cap on the total paid (#1436)", () => {
+    const ledger = [
+      { entryId: "e1", beneficiaryId: "b", amount: 100, status: "PENDING" },
+      { entryId: "e2", beneficiaryId: "b", amount: 100, status: "PENDING" },
+    ];
+    const { paid, totalPaid } = processPayouts(ledger, "b", { maxAmount: 150 });
+    expect(totalPaid).toBeLessThanOrEqual(150);
+    expect(paid.map((e) => e.entryId)).toEqual(["e1"]);
+    expect(ledger[1].status).toBe("PENDING");
+  });
+
+  test("skips an oversized entry and still pays smaller later entries (#1436)", () => {
+    const ledger = [
+      { entryId: "e1", beneficiaryId: "b", amount: 500, status: "PENDING" },
+      { entryId: "e2", beneficiaryId: "b", amount: 50, status: "PENDING" },
+      { entryId: "e3", beneficiaryId: "b", amount: 40, status: "PENDING" },
+    ];
+    const { paid, totalPaid } = processPayouts(ledger, "b", { maxAmount: 100 });
+    expect(paid.map((e) => e.entryId)).toEqual(["e2", "e3"]);
+    expect(totalPaid).toBe(90);
+    expect(ledger[0].status).toBe("PENDING");
   });
 });
 

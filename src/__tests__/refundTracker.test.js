@@ -4,7 +4,31 @@ const {
   updateRefundStatus,
   summarizeRefunds
 } = require('../refunds/refundTracker');
+
 const { cancelBatchSwaps } = require('../batch/batchCanceller');
+
+describe('summarizeRefunds exact totals (#1433)', () => {
+  const refundOf = (amount, status = REFUND_STATUSES.PENDING) => ({
+    ...createRefundRecord({ swapId: `swap-${amount}`, amount, policy: 'FULL', now: 1_700_000_000_000 }),
+    status,
+  });
+
+  test('0.1 + 0.2 totals exactly 0.3', () => {
+    const summary = summarizeRefunds([refundOf(0.1), refundOf(0.2)]);
+    expect(summary.totalAmount).toBe(0.3);
+  });
+
+  test('sums many 7-decimal amounts without drift', () => {
+    const refunds = Array.from({ length: 1000 }, () => refundOf(0.1));
+    expect(summarizeRefunds(refunds).totalAmount).toBe(100);
+  });
+
+  test('rejects negative or non-numeric amounts', () => {
+    const raw = (amount) => ({ refundId: 'r', swapId: 's', amount, status: REFUND_STATUSES.PENDING });
+    expect(() => summarizeRefunds([raw(-1)])).toThrow(RangeError);
+    expect(() => summarizeRefunds([raw('1')])).toThrow(RangeError);
+  });
+});
 
 describe('refund tracking', () => {
   test('cancellation creates a pending refund record', () => {
