@@ -21,6 +21,7 @@ const {
   calculateBatchFees,
   MAX_BATCH_SIZE,
   BASE_FEE_PER_SWAP,
+  MAX_OVERRIDE_FEE_BPS,
 } = require("../batch/batchFeeCalculator");
 
 // ── Arbitraries ───────────────────────────────────────────────────────────────
@@ -253,7 +254,7 @@ describe("#880 — Property: overrideFeeBps overrides tier selection", () => {
     fc.assert(
       fc.property(
         validBatch,
-        fc.integer({ min: 0, max: 100 }),
+        fc.integer({ min: 0, max: MAX_OVERRIDE_FEE_BPS }),
         (swaps, bps) => {
           const result = calculateBatchFees(swaps, { overrideFeeBps: bps });
           expect(result.effectiveFeeBps).toBe(bps);

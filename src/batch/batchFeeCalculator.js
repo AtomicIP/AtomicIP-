@@ -22,7 +22,25 @@ const PROTOCOL_SPLIT_BPS  = 2000;   // 20% of fee goes to protocol treasury
 const MAX_BATCH_SIZE       = 100;
 const BPS_DENOM            = 10_000;
 
+// Documented range for `overrideFeeBps`: 0 (fee-free) up to the highest tier rate.
+// A negative override would pay a rebate out of the protocol; anything above the
+// highest tier would charge more than the tier schedule allows.
+const MAX_OVERRIDE_FEE_BPS = Math.max(...FEE_TIERS.map((tier) => tier.bps));
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+function validateOverrideFeeBps(overrideFeeBps) {
+  if (
+    typeof overrideFeeBps !== "number" ||
+    !Number.isFinite(overrideFeeBps) ||
+    overrideFeeBps < 0 ||
+    overrideFeeBps > MAX_OVERRIDE_FEE_BPS
+  ) {
+    throw new RangeError(
+      `overrideFeeBps must be a number between 0 and ${MAX_OVERRIDE_FEE_BPS} inclusive.`
+    );
+  }
+}
 
 function getTierRate(volume) {
   let bps = FEE_TIERS[0].bps;
@@ -48,6 +66,8 @@ function validateSwap(swap, index) {
  *
  * @param {Array<{ id?: string, amount: number, value: number }>} swaps
  * @param {{ overrideFeeBps?: number, applyBatchDiscount?: boolean }} [options]
+ *   overrideFeeBps must be within [0, MAX_OVERRIDE_FEE_BPS] (0 to the highest tier rate);
+ *   a value outside that range throws RangeError.
  * @returns {BatchFeeResult}
  *
  * @typedef {Object} SwapFee
@@ -81,6 +101,8 @@ function calculateBatchFees(swaps, options = {}) {
   swaps.forEach(validateSwap);
 
   const { overrideFeeBps, applyBatchDiscount = true } = options;
+  if (overrideFeeBps !== undefined && overrideFeeBps !== null) validateOverrideFeeBps(overrideFeeBps);
+
   const totalVolume = swaps.reduce((s, sw) => s + sw.value, 0);
   const tierBps = overrideFeeBps ?? getTierRate(totalVolume);
 
@@ -136,4 +158,5 @@ module.exports = {
   BATCH_DISCOUNT_BPS,
   PROTOCOL_SPLIT_BPS,
   MAX_BATCH_SIZE,
+  MAX_OVERRIDE_FEE_BPS,
 };
