@@ -2,13 +2,19 @@
 //! faceted results and saved searches.
 //!
 //! Matching and faceting are pure functions over `(IpRecord, metadata)` pairs so
-//! they can be tested without the HTTP layer. Metadata and saved searches live in
-//! process memory, the same way commitment tags do in `commitments.rs`.
+//! they can be tested without the HTTP layer.
+//!
+//! #1417: listings and saved searches live in an [`IpSearchStore`]. When the
+//! server is started with `IP_SEARCH_STORE_PATH`, the store is loaded from a JSON
+//! snapshot at that path and every mutation rewrites the snapshot before it
+//! succeeds, so the index and saved searches survive a restart. Without the
+//! variable the store is in memory only, as before.
 
 use dashmap::DashMap;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::schemas::IpRecord;
@@ -18,6 +24,9 @@ const DEFAULT_PAGE_SIZE: usize = 20;
 const MAX_SAVED_SEARCHES_PER_OWNER: usize = 20;
 const MAX_SEARCH_NAME_LENGTH: usize = 64;
 const MAX_FIELD_LENGTH: usize = 256;
+
+/// Environment variable naming the JSON snapshot file for the search index (#1417).
+pub const STORE_PATH_ENV: &str = "IP_SEARCH_STORE_PATH";
 
 /// Marketplace-facing metadata attached to an IP record. Only the fields
 /// search can filter on are stored here; the commitment itself stays on-chain.
@@ -92,176 +101,428 @@ pub struct SaveSearchRequest {
     pub filters: IpSearchFilters,
 }
 
-/// Searchable listings keyed by ip_id: the record snapshot plus its metadata.
-static LISTINGS: Lazy<DashMap<u64, (IpRecord, IpSearchMetadata)>> = Lazy::new(DashMap::new);
-static SAVED_SEARCHES: Lazy<DashMap<String, Vec<SavedSearch>>> = Lazy::new(DashMap::new);
-static NEXT_SAVED_SEARCH_ID: AtomicU64 = AtomicU64::new(1);
+/// Durable form of the store: every listing and saved search, plus the next
+/// saved-search id, so ids are not reused after a restart (#1417).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Snapshot {
+    listings: Vec<(IpRecord, IpSearchMetadata)>,
+    saved_searches: Vec<SavedSearch>,
+    next_saved_search_id: u64,
+}
 
-/// Indexes (or re-indexes) an IP for search. The record snapshot is stored with
-/// the metadata so search does not depend on any other store. Category and
-/// jurisdiction are normalized to lowercase so facets and filters are
-/// case-insensitive.
+/// Searchable listings and saved searches, optionally backed by a JSON snapshot (#1417).
+///
+/// Mutations are serialized by `write_lock`. Each one is written to the snapshot
+/// before it is reported as successful, and it is rolled back if the write fails,
+/// so a success response always survives a restart.
+pub struct IpSearchStore {
+    /// Searchable listings keyed by ip_id: the record snapshot plus its metadata.
+    listings: DashMap<u64, (IpRecord, IpSearchMetadata)>,
+    saved_searches: DashMap<String, Vec<SavedSearch>>,
+    next_saved_search_id: AtomicU64,
+    write_lock: Mutex<()>,
+    path: Option<PathBuf>,
+}
+
+impl IpSearchStore {
+    /// A store that keeps everything in process memory only.
+    pub fn in_memory() -> Self {
+        Self {
+            listings: DashMap::new(),
+            saved_searches: DashMap::new(),
+            next_saved_search_id: AtomicU64::new(1),
+            write_lock: Mutex::new(()),
+            path: None,
+        }
+    }
+
+    /// Opens the store backed by the snapshot at `path`, loading whatever it holds.
+    /// A missing file is an empty store; an unreadable or invalid one is an error,
+    /// so the server does not start with an index that silently lost data.
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let mut store = Self::in_memory();
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let snapshot: Snapshot = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid IP search snapshot {}: {e}", path.display()))?;
+                let mut highest_id = 0;
+                for (record, metadata) in snapshot.listings {
+                    store.listings.insert(record.ip_id, (record, metadata));
+                }
+                for saved in snapshot.saved_searches {
+                    highest_id = highest_id.max(saved.id);
+                    store.saved_searches.entry(saved.owner.clone()).or_default().push(saved);
+                }
+                let next = snapshot.next_saved_search_id.max(highest_id + 1).max(1);
+                store.next_saved_search_id = AtomicU64::new(next);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed reading IP search snapshot: {error}")),
+        }
+        store.path = Some(path);
+        Ok(store)
+    }
+
+    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the full snapshot to disk. A no-op for in-memory stores.
+    fn persist(&self) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut listings: Vec<(IpRecord, IpSearchMetadata)> =
+            self.listings.iter().map(|entry| entry.value().clone()).collect();
+        listings.sort_by_key(|(record, _)| record.ip_id);
+        let mut saved_searches: Vec<SavedSearch> =
+            self.saved_searches.iter().flat_map(|entry| entry.value().clone()).collect();
+        saved_searches.sort_by_key(|saved| saved.id);
+        let snapshot = Snapshot {
+            listings,
+            saved_searches,
+            next_saved_search_id: self.next_saved_search_id.load(Ordering::Relaxed),
+        };
+        let bytes = serde_json::to_vec(&snapshot)
+            .map_err(|e| format!("failed serializing IP search snapshot: {e}"))?;
+        write_atomically(path, &bytes)
+    }
+
+    /// Indexes (or re-indexes) an IP for search. The record snapshot is stored with
+    /// the metadata so search does not depend on any other store. Category and
+    /// jurisdiction are normalized to lowercase so facets and filters are
+    /// case-insensitive.
+    pub fn index_listing(
+        &self,
+        record: IpRecord,
+        mut metadata: IpSearchMetadata,
+    ) -> Result<IpSearchMetadata, String> {
+        metadata.title = metadata.title.trim().to_string();
+        metadata.description = metadata.description.trim().to_string();
+        metadata.category = metadata.category.trim().to_ascii_lowercase();
+        metadata.jurisdiction = metadata.jurisdiction.trim().to_ascii_lowercase();
+
+        if metadata.title.is_empty() {
+            return Err("title must not be empty".to_string());
+        }
+        if metadata.category.is_empty() || metadata.jurisdiction.is_empty() {
+            return Err("category and jurisdiction must not be empty".to_string());
+        }
+        for field in [&metadata.title, &metadata.description, &metadata.category, &metadata.jurisdiction] {
+            if field.len() > MAX_FIELD_LENGTH {
+                return Err(format!("metadata fields must be at most {MAX_FIELD_LENGTH} bytes"));
+            }
+        }
+
+        let _writes = self.lock_writes();
+        let ip_id = record.ip_id;
+        let previous = self.listings.insert(ip_id, (record, metadata.clone()));
+        if let Err(error) = self.persist() {
+            match previous {
+                Some(previous) => {
+                    self.listings.insert(ip_id, previous);
+                }
+                None => {
+                    self.listings.remove(&ip_id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(metadata)
+    }
+
+    /// Every indexed listing, in no particular order. Feed this to [`search`].
+    ///
+    /// #1390: the stored record snapshot is refreshed from the IP record cache
+    /// (the server's view of the on-chain registry) on every read, so owner,
+    /// revocation state and timestamp follow transfers and revocations instead of
+    /// freezing at index time. When the cache has no entry the last known snapshot
+    /// is used.
+    pub fn listings(&self) -> Vec<(IpRecord, Option<IpSearchMetadata>)> {
+        let ids: Vec<u64> = self.listings.iter().map(|entry| *entry.key()).collect();
+        ids.into_iter()
+            .filter_map(|ip_id| {
+                if let Some(fresh) = crate::cache::get::<IpRecord>(&crate::cache::ip_key(ip_id)) {
+                    self.refresh_record(fresh);
+                }
+                self.listings.get(&ip_id).map(|entry| {
+                    let (record, metadata) = entry.value().clone();
+                    (record, Some(metadata))
+                })
+            })
+            .collect()
+    }
+
+    /// Replaces the record snapshot of an indexed listing with `record` (#1390).
+    /// Call this whenever the registry reports a new owner, a revocation or any
+    /// other change to an IP. Does nothing if the IP is not indexed. Refreshes are
+    /// not written to the snapshot: they come from the registry cache and are
+    /// refreshed again on the next read.
+    pub fn refresh_record(&self, record: IpRecord) {
+        if let Some(mut entry) = self.listings.get_mut(&record.ip_id) {
+            entry.value_mut().0 = record;
+        }
+    }
+
+    /// Search indexed IP listings directly, without cloning the whole index upfront.
+    /// Unlike calling `search(&listings(), filters)`, this streams over the
+    /// DashMap shard-by-shard and only clones matching records.
+    pub fn search_index(&self, filters: &IpSearchFilters) -> Result<IpSearchResponse, String> {
+        // #1389: revoked IPs are withdrawn on-chain and stay hidden unless explicitly requested.
+        let include_revoked = filters.include_revoked.unwrap_or(false);
+        let terms: Vec<String> = filters
+            .q
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+        let category = filters.category.as_ref().map(|c| c.trim().to_ascii_lowercase());
+        let jurisdiction = filters.jurisdiction.as_ref().map(|j| j.trim().to_ascii_lowercase());
+
+        if let (Some(min), Some(max)) = (filters.min_price, filters.max_price) {
+            if min > max {
+                return Err("min_price must not exceed max_price".to_string());
+            }
+        }
+        if let (Some(after), Some(before)) = (filters.registered_after, filters.registered_before) {
+            if after > before {
+                return Err("registered_after must not exceed registered_before".to_string());
+            }
+        }
+
+        let mut matches: Vec<(IpRecord, IpSearchMetadata)> = self
+            .listings
+            .iter()
+            .filter_map(|entry| {
+                let (record, meta) = entry.value();
+
+                if record.revoked && !include_revoked {
+                    return None;
+                }
+                if let Some(after) = filters.registered_after {
+                    if record.timestamp < after {
+                        return None;
+                    }
+                }
+                if let Some(before) = filters.registered_before {
+                    if record.timestamp > before {
+                        return None;
+                    }
+                }
+                if let Some(min) = filters.min_price {
+                    if meta.price.map_or(true, |p| p < min) {
+                        return None;
+                    }
+                }
+                if let Some(max) = filters.max_price {
+                    if meta.price.map_or(true, |p| p > max) {
+                        return None;
+                    }
+                }
+                if let Some(cat) = &category {
+                    if &meta.category != cat {
+                        return None;
+                    }
+                }
+                if let Some(jur) = &jurisdiction {
+                    if &meta.jurisdiction != jur {
+                        return None;
+                    }
+                }
+                if !terms.is_empty() {
+                    let haystack = format!(
+                        "{} {} {} {}",
+                        meta.title.to_lowercase(),
+                        meta.description.to_lowercase(),
+                        meta.category,
+                        meta.jurisdiction
+                    );
+                    if !terms.iter().all(|term| {
+                        haystack.split(|c: char| !c.is_alphanumeric()).any(|word| word == term.as_str())
+                    }) {
+                        return None;
+                    }
+                }
+                Some((record.clone(), meta.clone()))
+            })
+            .collect();
+
+        matches.sort_by_key(|(record, _)| record.ip_id);
+
+        let facets = SearchFacets {
+            categories: facet_counts(matches.iter().map(|(_, m)| m.category.clone())),
+            jurisdictions: facet_counts(matches.iter().map(|(_, m)| m.jurisdiction.clone())),
+        };
+
+        let total = matches.len();
+        let limit = filters.limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
+        let offset = filters.offset.unwrap_or(0);
+        let items = matches
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(record, _)| record)
+            .collect();
+
+        Ok(IpSearchResponse { total, items, facets })
+    }
+
+    pub fn get_metadata(&self, ip_id: u64) -> Option<IpSearchMetadata> {
+        self.listings.get(&ip_id).map(|entry| entry.value().1.clone())
+    }
+
+    /// Saves a named search for `owner`. Names must be unique per owner.
+    pub fn save_search(
+        &self,
+        owner: &str,
+        name: &str,
+        filters: IpSearchFilters,
+    ) -> Result<SavedSearch, String> {
+        let owner = owner.trim();
+        let name = name.trim();
+        if owner.is_empty() {
+            return Err("owner must not be empty".to_string());
+        }
+        if name.is_empty() || name.len() > MAX_SEARCH_NAME_LENGTH {
+            return Err(format!("name must be 1-{MAX_SEARCH_NAME_LENGTH} characters"));
+        }
+
+        let _writes = self.lock_writes();
+        let saved = {
+            let mut entry = self.saved_searches.entry(owner.to_string()).or_default();
+            if entry.iter().any(|s| s.name == name) {
+                return Err(format!("a saved search named '{name}' already exists"));
+            }
+            if entry.len() >= MAX_SAVED_SEARCHES_PER_OWNER {
+                return Err(format!("an owner may have at most {MAX_SAVED_SEARCHES_PER_OWNER} saved searches"));
+            }
+            let saved = SavedSearch {
+                id: self.next_saved_search_id.fetch_add(1, Ordering::Relaxed),
+                owner: owner.to_string(),
+                name: name.to_string(),
+                filters,
+            };
+            entry.push(saved.clone());
+            saved
+        };
+        if let Err(error) = self.persist() {
+            if let Some(mut entry) = self.saved_searches.get_mut(owner) {
+                entry.retain(|s| s.id != saved.id);
+            }
+            return Err(error);
+        }
+        Ok(saved)
+    }
+
+    pub fn list_saved_searches(&self, owner: &str) -> Vec<SavedSearch> {
+        self.saved_searches
+            .get(owner.trim())
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default()
+    }
+
+    /// Removes a saved search. Returns `Ok(false)` if the owner has no search with
+    /// that id. If the snapshot cannot be written, the search is restored and the
+    /// error is returned, so a 204 is never sent for a deletion that did not persist.
+    pub fn delete_saved_search(&self, owner: &str, id: u64) -> Result<bool, String> {
+        let owner = owner.trim();
+        let _writes = self.lock_writes();
+        let removed = {
+            let Some(mut entry) = self.saved_searches.get_mut(owner) else {
+                return Ok(false);
+            };
+            let Some(position) = entry.iter().position(|s| s.id == id) else {
+                return Ok(false);
+            };
+            (position, entry.remove(position))
+        };
+        if let Err(error) = self.persist() {
+            if let Some(mut entry) = self.saved_searches.get_mut(owner) {
+                let (position, saved) = removed;
+                let at = position.min(entry.len());
+                entry.insert(at, saved);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Owner of the saved search with `id`, if it exists. Lets callers tell a
+    /// missing search (404) from someone else's (403).
+    pub fn saved_search_owner(&self, id: u64) -> Option<String> {
+        self.saved_searches
+            .iter()
+            .find_map(|entry| entry.value().iter().find(|s| s.id == id).map(|s| s.owner.clone()))
+    }
+}
+
+/// Process-wide store used by the HTTP handlers. Set once at startup by
+/// [`init_persistence`]; until then it is an in-memory store.
+static STORE: OnceLock<IpSearchStore> = OnceLock::new();
+
+fn store() -> &'static IpSearchStore {
+    STORE.get_or_init(IpSearchStore::in_memory)
+}
+
+/// Opens the process-wide store from the snapshot at `path` (#1417). Must run
+/// before any search or listing is served, because the store cannot be replaced
+/// once it is in use.
+pub fn init_persistence(path: PathBuf) -> Result<(), String> {
+    let opened = IpSearchStore::open(path)?;
+    STORE
+        .set(opened)
+        .map_err(|_| "IP search store was already in use before persistence was configured".to_string())
+}
+
+/// Writes `bytes` to `path` through a temporary file, so a crash mid-write
+/// leaves the previous snapshot intact.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating IP search snapshot directory: {e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "IP search snapshot path must name a file".to_string())?;
+    let temp_path = path.with_file_name(format!("{}.tmp", file_name.to_string_lossy()));
+    let mut file = std::fs::File::create(&temp_path)
+        .map_err(|e| format!("failed writing IP search snapshot: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed writing IP search snapshot: {e}"))?;
+    std::fs::rename(&temp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        format!("failed replacing IP search snapshot: {e}")
+    })
+}
+
+/// Indexes (or re-indexes) an IP for search. See [`IpSearchStore::index_listing`].
 pub fn index_listing(
     record: IpRecord,
-    mut metadata: IpSearchMetadata,
+    metadata: IpSearchMetadata,
 ) -> Result<IpSearchMetadata, String> {
-    metadata.title = metadata.title.trim().to_string();
-    metadata.description = metadata.description.trim().to_string();
-    metadata.category = metadata.category.trim().to_ascii_lowercase();
-    metadata.jurisdiction = metadata.jurisdiction.trim().to_ascii_lowercase();
-
-    if metadata.title.is_empty() {
-        return Err("title must not be empty".to_string());
-    }
-    if metadata.category.is_empty() || metadata.jurisdiction.is_empty() {
-        return Err("category and jurisdiction must not be empty".to_string());
-    }
-    for field in [&metadata.title, &metadata.description, &metadata.category, &metadata.jurisdiction] {
-        if field.len() > MAX_FIELD_LENGTH {
-            return Err(format!("metadata fields must be at most {MAX_FIELD_LENGTH} bytes"));
-        }
-    }
-
-    LISTINGS.insert(record.ip_id, (record, metadata.clone()));
-    Ok(metadata)
+    store().index_listing(record, metadata)
 }
 
-/// Every indexed listing, in no particular order. Feed this to [`search`].
-///
-/// #1390: the stored record snapshot is refreshed from the IP record cache
-/// (the server's view of the on-chain registry) on every read, so owner,
-/// revocation state and timestamp follow transfers and revocations instead of
-/// freezing at index time. When the cache has no entry the last known snapshot
-/// is used.
+/// Every indexed listing. See [`IpSearchStore::listings`].
 pub fn listings() -> Vec<(IpRecord, Option<IpSearchMetadata>)> {
-    let ids: Vec<u64> = LISTINGS.iter().map(|entry| *entry.key()).collect();
-    ids.into_iter()
-        .filter_map(|ip_id| {
-            if let Some(fresh) = crate::cache::get::<IpRecord>(&crate::cache::ip_key(ip_id)) {
-                refresh_record(fresh);
-            }
-            LISTINGS.get(&ip_id).map(|entry| {
-                let (record, metadata) = entry.value().clone();
-                (record, Some(metadata))
-            })
-        })
-        .collect()
+    store().listings()
 }
 
-/// Replaces the record snapshot of an indexed listing with `record` (#1390).
-/// Call this whenever the registry reports a new owner, a revocation or any
-/// other change to an IP. Does nothing if the IP is not indexed.
+/// Replaces the record snapshot of an indexed listing. See [`IpSearchStore::refresh_record`].
 pub fn refresh_record(record: IpRecord) {
-    if let Some(mut entry) = LISTINGS.get_mut(&record.ip_id) {
-        entry.value_mut().0 = record;
-    }
+    store().refresh_record(record)
 }
 
-/// Search indexed IP listings directly, without cloning the whole index upfront.
-/// Unlike calling `search(&listings(), filters)`, this streams over the
-/// DashMap shard-by-shard and only clones matching records.
+/// Search indexed IP listings. See [`IpSearchStore::search_index`].
 pub fn search_index(filters: &IpSearchFilters) -> Result<IpSearchResponse, String> {
-    // #1389: revoked IPs are withdrawn on-chain and stay hidden unless explicitly requested.
-    let include_revoked = filters.include_revoked.unwrap_or(false);
-    let terms: Vec<String> = filters
-        .q
-        .as_deref()
-        .unwrap_or("")
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .collect();
-    let category = filters.category.as_ref().map(|c| c.trim().to_ascii_lowercase());
-    let jurisdiction = filters.jurisdiction.as_ref().map(|j| j.trim().to_ascii_lowercase());
-
-    if let (Some(min), Some(max)) = (filters.min_price, filters.max_price) {
-        if min > max {
-            return Err("min_price must not exceed max_price".to_string());
-        }
-    }
-    if let (Some(after), Some(before)) = (filters.registered_after, filters.registered_before) {
-        if after > before {
-            return Err("registered_after must not exceed registered_before".to_string());
-        }
-    }
-
-    let mut matches: Vec<(IpRecord, IpSearchMetadata)> = LISTINGS
-        .iter()
-        .filter_map(|entry| {
-            let (record, meta) = entry.value();
-
-            if record.revoked && !include_revoked {
-                return None;
-            }
-            if let Some(after) = filters.registered_after {
-                if record.timestamp < after {
-                    return None;
-                }
-            }
-            if let Some(before) = filters.registered_before {
-                if record.timestamp > before {
-                    return None;
-                }
-            }
-            if let Some(min) = filters.min_price {
-                if meta.price.map_or(true, |p| p < min) {
-                    return None;
-                }
-            }
-            if let Some(max) = filters.max_price {
-                if meta.price.map_or(true, |p| p > max) {
-                    return None;
-                }
-            }
-            if let Some(cat) = &category {
-                if &meta.category != cat {
-                    return None;
-                }
-            }
-            if let Some(jur) = &jurisdiction {
-                if &meta.jurisdiction != jur {
-                    return None;
-                }
-            }
-            if !terms.is_empty() {
-                let haystack = format!(
-                    "{} {} {} {}",
-                    meta.title.to_lowercase(),
-                    meta.description.to_lowercase(),
-                    meta.category,
-                    meta.jurisdiction
-                );
-                if !terms.iter().all(|term| {
-                    haystack.split(|c: char| !c.is_alphanumeric()).any(|word| word == term.as_str())
-                }) {
-                    return None;
-                }
-            }
-            Some((record.clone(), meta.clone()))
-        })
-        .collect();
-
-    matches.sort_by_key(|(record, _)| record.ip_id);
-
-    let facets = SearchFacets {
-        categories: facet_counts(matches.iter().map(|(_, m)| m.category.clone())),
-        jurisdictions: facet_counts(matches.iter().map(|(_, m)| m.jurisdiction.clone())),
-    };
-
-    let total = matches.len();
-    let limit = filters.limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
-    let offset = filters.offset.unwrap_or(0);
-    let items = matches
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|(record, _)| record)
-        .collect();
-
-    Ok(IpSearchResponse { total, items, facets })
+    store().search_index(filters)
 }
 
 pub fn get_metadata(ip_id: u64) -> Option<IpSearchMetadata> {
-    LISTINGS.get(&ip_id).map(|entry| entry.value().1.clone())
+    store().get_metadata(ip_id)
 }
 
 /// Runs `filters` against `records`, returning a page of matches and facet counts
@@ -374,58 +635,23 @@ fn facet_counts(values: impl Iterator<Item = String>) -> Vec<FacetCount> {
     facets
 }
 
-/// Saves a named search for `owner`. Names must be unique per owner.
+/// Saves a named search for `owner`. See [`IpSearchStore::save_search`].
 pub fn save_search(owner: &str, name: &str, filters: IpSearchFilters) -> Result<SavedSearch, String> {
-    let owner = owner.trim();
-    let name = name.trim();
-    if owner.is_empty() {
-        return Err("owner must not be empty".to_string());
-    }
-    if name.is_empty() || name.len() > MAX_SEARCH_NAME_LENGTH {
-        return Err(format!("name must be 1-{MAX_SEARCH_NAME_LENGTH} characters"));
-    }
-
-    let mut entry = SAVED_SEARCHES.entry(owner.to_string()).or_default();
-    if entry.iter().any(|s| s.name == name) {
-        return Err(format!("a saved search named '{name}' already exists"));
-    }
-    if entry.len() >= MAX_SAVED_SEARCHES_PER_OWNER {
-        return Err(format!("an owner may have at most {MAX_SAVED_SEARCHES_PER_OWNER} saved searches"));
-    }
-
-    let saved = SavedSearch {
-        id: NEXT_SAVED_SEARCH_ID.fetch_add(1, Ordering::Relaxed),
-        owner: owner.to_string(),
-        name: name.to_string(),
-        filters,
-    };
-    entry.push(saved.clone());
-    Ok(saved)
+    store().save_search(owner, name, filters)
 }
 
 pub fn list_saved_searches(owner: &str) -> Vec<SavedSearch> {
-    SAVED_SEARCHES
-        .get(owner.trim())
-        .map(|entry| entry.value().clone())
-        .unwrap_or_default()
+    store().list_saved_searches(owner)
 }
 
-/// Removes a saved search. Returns `false` if the owner has no search with that id.
-pub fn delete_saved_search(owner: &str, id: u64) -> bool {
-    let Some(mut entry) = SAVED_SEARCHES.get_mut(owner.trim()) else {
-        return false;
-    };
-    let before = entry.len();
-    entry.retain(|s| s.id != id);
-    entry.len() != before
+/// Removes a saved search. See [`IpSearchStore::delete_saved_search`].
+pub fn delete_saved_search(owner: &str, id: u64) -> Result<bool, String> {
+    store().delete_saved_search(owner, id)
 }
 
-/// Owner of the saved search with `id`, if it exists. Lets callers tell a
-/// missing search (404) from someone else's (403).
+/// Owner of the saved search with `id`, if it exists. See [`IpSearchStore::saved_search_owner`].
 pub fn saved_search_owner(id: u64) -> Option<String> {
-    SAVED_SEARCHES
-        .iter()
-        .find_map(|entry| entry.value().iter().find(|s| s.id == id).map(|s| s.owner.clone()))
+    store().saved_search_owner(id)
 }
 
 #[cfg(test)]
@@ -464,6 +690,12 @@ mod tests {
 
     fn ids(resp: &IpSearchResponse) -> Vec<u64> {
         resp.items.iter().map(|r| r.ip_id).collect()
+    }
+
+    fn temp_snapshot(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("ip-search-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
     }
 
     #[test]
@@ -560,8 +792,8 @@ mod tests {
         assert!(save_search("GOTHER-TEST-1090", "solar deals", f.clone()).is_ok());
 
         assert_eq!(list_saved_searches(owner), vec![saved.clone()]);
-        assert!(delete_saved_search(owner, saved.id));
-        assert!(!delete_saved_search(owner, saved.id));
+        assert_eq!(delete_saved_search(owner, saved.id), Ok(true));
+        assert_eq!(delete_saved_search(owner, saved.id), Ok(false));
         assert!(list_saved_searches(owner).is_empty());
     }
 
@@ -570,5 +802,88 @@ mod tests {
         let long = "n".repeat(MAX_SEARCH_NAME_LENGTH + 1);
         assert!(save_search("GLEN-TEST-1090", &long, IpSearchFilters::default()).is_err());
         assert!(save_search("", "ok", IpSearchFilters::default()).is_err());
+    }
+
+    // ── Durability across restarts (#1417) ────────────────────────────────────
+
+    #[test]
+    fn listings_and_saved_searches_survive_a_restart() {
+        let path = temp_snapshot("restart");
+        let filters = IpSearchFilters { q: Some("solar".into()), ..Default::default() };
+        let first_id;
+        {
+            let store = IpSearchStore::open(path.clone()).unwrap();
+            store.index_listing(record(1, 100), meta("Solar Cell", "thin film", "energy", "us", Some(500))).unwrap();
+            store.index_listing(record(2, 200), meta("Battery", "lithium storage", "energy", "ng", None)).unwrap();
+            first_id = store.save_search("GRESTART", "solar", filters.clone()).unwrap().id;
+            let removed = store.save_search("GRESTART", "temporary", filters.clone()).unwrap();
+            assert_eq!(store.delete_saved_search("GRESTART", removed.id), Ok(true));
+        }
+
+        // A fresh store reads everything back from disk: the index is rebuilt.
+        let reopened = IpSearchStore::open(path.clone()).unwrap();
+        let resp = reopened
+            .search_index(&IpSearchFilters { q: Some("lithium".into()), ..Default::default() })
+            .unwrap();
+        assert_eq!(ids(&resp), vec![2]);
+        assert_eq!(reopened.get_metadata(1).unwrap().title, "Solar Cell");
+        assert_eq!(reopened.list_saved_searches("GRESTART").len(), 1);
+        assert_eq!(reopened.list_saved_searches("GRESTART")[0].id, first_id);
+        assert_eq!(reopened.saved_search_owner(first_id).as_deref(), Some("GRESTART"));
+
+        // Ids are never reused after a restart, even for a search deleted before it.
+        let next = reopened.save_search("GRESTART", "after restart", filters).unwrap();
+        assert!(next.id > first_id + 1, "id {} reused a deleted id", next.id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_snapshot_opens_as_an_empty_store() {
+        let path = temp_snapshot("missing");
+        let store = IpSearchStore::open(path.clone()).unwrap();
+        assert!(store.search_index(&IpSearchFilters::default()).unwrap().items.is_empty());
+        assert!(!path.exists(), "opening must not create the snapshot");
+    }
+
+    #[test]
+    fn corrupt_snapshot_fails_to_open_instead_of_dropping_data() {
+        let path = temp_snapshot("corrupt");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let err = IpSearchStore::open(path.clone()).err().expect("corrupt snapshot must be rejected");
+        assert!(err.contains("invalid IP search snapshot"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store whose snapshot path is a directory, so every write fails at rename.
+    fn store_with_unwritable_snapshot(name: &str) -> (IpSearchStore, PathBuf) {
+        let blocker = temp_snapshot(name);
+        std::fs::create_dir_all(&blocker).unwrap();
+        let mut store = IpSearchStore::in_memory();
+        store.path = Some(blocker.clone());
+        (store, blocker)
+    }
+
+    #[test]
+    fn failed_snapshot_write_rolls_back_the_mutation() {
+        let (store, blocker) = store_with_unwritable_snapshot("rollback");
+
+        assert!(store.index_listing(record(7, 1), meta("Lost", "", "tools", "us", None)).is_err());
+        assert!(store.get_metadata(7).is_none(), "unsaved listing must not stay visible");
+
+        assert!(store.save_search("GROLLBACK", "unsaved", IpSearchFilters::default()).is_err());
+        assert!(store.list_saved_searches("GROLLBACK").is_empty());
+        let _ = std::fs::remove_dir_all(&blocker);
+    }
+
+    #[test]
+    fn failed_delete_write_restores_the_saved_search() {
+        let (mut store, blocker) = store_with_unwritable_snapshot("delete-rollback");
+        store.path = None;
+        let saved = store.save_search("GKEEP", "keep me", IpSearchFilters::default()).unwrap();
+        store.path = Some(blocker.clone());
+
+        assert!(store.delete_saved_search("GKEEP", saved.id).is_err());
+        assert_eq!(store.list_saved_searches("GKEEP"), vec![saved]);
+        let _ = std::fs::remove_dir_all(&blocker);
     }
 }
