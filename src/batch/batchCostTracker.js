@@ -27,13 +27,18 @@ function calculateBatchCosts(operations, rates = {}) {
     })
   );
 
+  const operationIds = new Set();
   const costs = operations.map((operation, index) => {
     if (!operation || typeof operation !== 'object')
     {throw new TypeError(`Operation at index ${index} must be an object.`);}
+    const id = operation.id ?? index;
+    if (operationIds.has(id))
+    {throw new RangeError('Duplicate operation id.');}
+    operationIds.add(id);
     const usage = Object.fromEntries(
       RESOURCE_TYPES.map((type) => {
         const value = operation[type] ?? 0;
-        validateNumber(value, `operation ${operation.id ?? index}.${type}`);
+        validateNumber(value, `operation ${id}.${type}`);
         return [type, value];
       })
     );
@@ -42,7 +47,7 @@ function calculateBatchCosts(operations, rates = {}) {
     );
     const total = RESOURCE_TYPES.reduce((sum, type) => sum + breakdown[type], 0);
     return {
-      id: operation.id ?? index,
+      id,
       usage,
       breakdown,
       total: +total.toFixed(8)
