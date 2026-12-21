@@ -153,3 +153,61 @@ describe('bulkSwapOperations module contract (#1316)', () => {
     });
   });
 });
+
+describe('executeBulkSwap — AbortSignal (#1561)', () => {
+  it('processes no items and returns empty results when signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const swaps = [
+      { swapId: 'swap-1', action: 'swap' },
+      { swapId: 'swap-2', action: 'swap' },
+    ];
+    const executor = jest.fn().mockResolvedValue({ ok: true });
+
+    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
+
+    expect(executor).not.toHaveBeenCalled();
+    expect(result.successCount).toBe(0);
+    expect(result.completedCount).toBe(0);
+    expect(result.batchSize).toBe(swaps.length);
+  });
+
+  it('stops mid-run when signal aborts and reports completed count', async () => {
+    const controller = new AbortController();
+    const swaps = [
+      { swapId: 'swap-1', action: 'swap' },
+      { swapId: 'swap-2', action: 'swap' },
+      { swapId: 'swap-3', action: 'swap' },
+    ];
+    let callCount = 0;
+    const executor = jest.fn().mockImplementation(async (swap) => {
+      callCount += 1;
+      if (callCount === 1) {
+        controller.abort();
+      }
+      return { ok: true };
+    });
+
+    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
+
+    expect(result.successCount).toBe(1);
+    expect(result.completedCount).toBe(1);
+    expect(result.batchSize).toBe(swaps.length);
+    expect(executor).toHaveBeenCalledTimes(1);
+  });
+
+  it('processes all items when signal is never aborted', async () => {
+    const controller = new AbortController();
+    const swaps = [
+      { swapId: 'swap-1', action: 'swap' },
+      { swapId: 'swap-2', action: 'swap' },
+    ];
+    const executor = jest.fn().mockResolvedValue({ ok: true });
+
+    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
+
+    expect(result.successCount).toBe(swaps.length);
+    expect(result.completedCount).toBe(swaps.length);
+  });
+});
