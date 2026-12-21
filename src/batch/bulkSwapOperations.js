@@ -3,9 +3,12 @@
  *
  * Allows a caller to submit a collection of related swap actions in a single
  * orchestration step rather than forcing one API round-trip per swap.
+ * Supported actions are 'swap' and 'cancel'.
  * Duplicate swapIds are reported as failed entries and none of those entries
  * are passed to the executor.
  */
+
+const ALLOWED_ACTIONS = new Set(['swap', 'cancel']);
 
 function validateSwapOperation(operation, index) {
   if (!operation || typeof operation !== "object") {
@@ -16,6 +19,9 @@ function validateSwapOperation(operation, index) {
   }
   if (!operation.action) {
     throw new TypeError(`Swap operation at index ${index} is missing action.`);
+  }
+  if (!ALLOWED_ACTIONS.has(operation.action)) {
+    throw new TypeError(`Swap operation at index ${index} has an unsupported action.`);
   }
 }
 
