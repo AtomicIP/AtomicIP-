@@ -2,11 +2,13 @@ use axum::{routing::get, routing::post, Router};
 use axum::body::Body;
 use axum::http::{StatusCode, HeaderMap};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::extract::{FromRef, Request};
 use utoipa::OpenApi;
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::timeout::TimeoutLayer;
 
 /// Shared application state injected into every handler.
 #[derive(Clone)]
@@ -321,6 +323,79 @@ const DEFAULT_BIND_ADDR: &str = "0.0.0.0";
 /// Default bind port used when `API_BIND_PORT` is unset.
 const DEFAULT_BIND_PORT: u16 = 8080;
 
+/// Default per-request timeout (seconds) applied to every route when
+/// `API_REQUEST_TIMEOUT_SECS` is unset (#1547).
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Environment variable that overrides the global request timeout.
+const REQUEST_TIMEOUT_ENV: &str = "API_REQUEST_TIMEOUT_SECS";
+/// Longer timeout (seconds) for long-running endpoints such as export (#1547).
+const LONG_RUNNING_TIMEOUT_SECS: u64 = 120;
+
+/// Resolve the global request timeout from `API_REQUEST_TIMEOUT_SECS`.
+///
+/// Invalid or zero values are logged and fall back to the default so the
+/// server always starts with a bounded request deadline.
+fn resolve_request_timeout() -> Duration {
+    match std::env::var(REQUEST_TIMEOUT_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            Ok(_) => {
+                tracing::error!(
+                    "invalid {REQUEST_TIMEOUT_ENV} {raw:?} (must be > 0); falling back to {DEFAULT_REQUEST_TIMEOUT_SECS}s"
+                );
+                Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS)
+            }
+            Err(e) => {
+                tracing::error!(
+                    "invalid {REQUEST_TIMEOUT_ENV} {raw:?} ({e}); falling back to {DEFAULT_REQUEST_TIMEOUT_SECS}s"
+                );
+                Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS)
+            }
+        },
+        _ => Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+    }
+}
+
+/// Structured 504 body returned when a request exceeds its deadline (#1547).
+fn timeout_response() -> Response {
+    let body = serde_json::json!({
+        "error": "request timed out",
+        "code": "REQUEST_TIMEOUT",
+        "status": StatusCode::GATEWAY_TIMEOUT.as_u16(),
+    });
+    (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
+}
+
+/// Middleware that enforces a per-request deadline and maps elapsed requests to
+/// a structured 504 response. Used instead of a bare `TimeoutLayer` so the
+/// timeout error carries a JSON body rather than an empty response.
+fn request_timeout_middleware(timeout: Duration) -> middleware::FromFnLayer<
+    fn(Request<Body>, Next, Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>,
+    Duration,
+    (Request<Body>,),
+    axum::body::Body,
+> {
+    async fn enforce(req: Request<Body>, next: Next, timeout: Duration) -> Response {
+        match tokio::time::timeout(timeout, next.run(req)).await {
+            Ok(response) => response,
+            Err(_) => {
+                tracing::warn!(timeout_secs = timeout.as_secs(), "request exceeded deadline");
+                timeout_response()
+            }
+        }
+    }
+
+    middleware::from_fn_with_state(timeout, enforce as fn(Request<Body>, Next, Duration) -> _)
+}
+
+/// Apply a route-specific timeout override to a router (#1547).
+fn with_timeout<S>(router: Router<S>, timeout: Duration) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(request_timeout_middleware(timeout))
+}
+
 /// Resolves the address the server should bind to from the environment.
 ///
 /// `API_BIND_ADDR` (default `0.0.0.0`) and `API_BIND_PORT` (default `8080`)
@@ -519,7 +594,7 @@ async fn main() {
     ));
     // Build the application router. `build_app` is the same router the
     // integration tests exercise, so production and tests share one route table.
-    let app = build_app();
+    let app = build_app().layer(request_timeout_middleware(resolve_request_timeout()));
 
     let bind_addr = resolve_bind_addr();
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
@@ -621,7 +696,6 @@ fn build_app() -> Router {
         .route("/health/detailed", get(health::detailed_health_handler))
         .route("/version", get(versioning::get_version_info))
         .route("/v1/ip/{ip_id}", get(handlers::get_ip))
-        .route("/v1/ip/export", get(handlers::export_commitments))
         .route("/v1/ip/similar", get(handlers::find_similar_commitments))
         .route("/v1/ip/owner/{owner}", get(handlers::list_ip_by_owner))
         .route("/v1/ip/owner/{owner}/cursor", get(handlers::list_ip_by_owner_cursor))
@@ -637,11 +711,17 @@ fn build_app() -> Router {
             middleware_pipeline::cors_middleware,
         ));
 
+    // #1547: long-running endpoints get a longer per-route timeout override.
+    let long_running_routes: Router<AppState> = Router::new()
+        .route("/v1/ip/export", get(handlers::export_commitments))
+        .layer(request_timeout_middleware(Duration::from_secs(LONG_RUNNING_TIMEOUT_SECS)));
+
     // #535: same signing enforcement as the production router, so the test
     // router exercises the identical middleware on the six write endpoints.
     let signed = middleware::from_fn(request_signing::verify_request_signature);
     let app = Router::<AppState>::new()
         .merge(public_read_routes)
+        .merge(long_running_routes)
         .route("/graphql", post(graphql_handler).layer(middleware::from_fn(auth::optional_auth)))
         .route("/graphql/ws", get(graphql_ws_handler))
         .route("/ws", get(ws_handler))
@@ -718,7 +798,8 @@ fn build_app() -> Router {
         .layer(middleware::from_fn(compression::compression_middleware))
         .layer(middleware::from_fn(validation_middleware::validation_logging_middleware))
         .layer(middleware::from_fn(require_json_content_type));
-    app
+    // #1547: global request timeout (configurable via API_REQUEST_TIMEOUT_SECS).
+    with_timeout(app, resolve_request_timeout())
 }
 
 /// Marketplace search routes that write or expose per-owner data. They take
@@ -2164,5 +2245,54 @@ mod tests {
         let app = build_app();
         let resp = app.oneshot(Request::builder().method("GET").uri("/v1/portfolio/GOWNER").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "unauthenticated portfolio read must be rejected");
+    }
+
+    // ── #1547: request timeout layer ─────────────────────────────────────────
+
+    #[test]
+    fn test_default_request_timeout_is_30s() {
+        // SAFETY: this test does not rely on the variable elsewhere.
+        std::env::remove_var(REQUEST_TIMEOUT_ENV);
+        assert_eq!(resolve_request_timeout(), Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS));
+    }
+
+    #[tokio::test]
+    async fn test_slow_handler_returns_504_with_structured_body() {
+        async fn slow_handler() -> StatusCode {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            StatusCode::OK
+        }
+
+        let app = Router::new()
+            .route("/slow", get(slow_handler))
+            .layer(request_timeout_middleware(Duration::from_millis(50)));
+
+        let resp = app
+            .oneshot(Request::builder().method("GET").uri("/slow").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "REQUEST_TIMEOUT");
+        assert_eq!(json["status"], 504);
+        assert!(json["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_fast_handler_completes_under_timeout() {
+        async fn fast_handler() -> StatusCode {
+            StatusCode::OK
+        }
+
+        let app = Router::new()
+            .route("/fast", get(fast_handler))
+            .layer(request_timeout_middleware(Duration::from_secs(5)));
+
+        let resp = app
+            .oneshot(Request::builder().method("GET").uri("/fast").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

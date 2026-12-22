@@ -175,6 +175,43 @@ jobs:
         env:
           REDIS_URL: redis://localhost:6379
 
+      - name: Verify all src/ modules load (#1549)
+        # Guards against syntax errors and load-time failures (e.g. the mixed
+        # `??`/`||` expression in bulkSwapOperations.js) that would prevent a
+        # module from being required at all.
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const root = path.resolve("src");
+          const files = [];
+          (function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (entry.isFile() && entry.name.endsWith(".js")) files.push(full);
+            }
+          })(root);
+          if (files.length === 0) {
+            console.error("::error::No JavaScript modules found under src/.");
+            process.exit(1);
+          }
+          let failed = 0;
+          for (const file of files.sort()) {
+            try {
+              require(file);
+            } catch (err) {
+              failed++;
+              console.error(`::error file=${path.relative(process.cwd(), file)}::Failed to load module: ${err && err.message ? err.message : err}`);
+            }
+          }
+          if (failed > 0) {
+            console.error(`::error::${failed} of ${files.length} module(s) under src/ failed to load.`);
+            process.exit(1);
+          }
+          console.log(`All ${files.length} module(s) under src/ loaded successfully.`);
+          '
+
       - name: Test (JS)
         run: npm test -- --coverage
 
