@@ -241,6 +241,24 @@ impl ResponseFormatter {
         }
     }
 
+    /// Create a request timeout error response (504)
+    ///
+    /// Used by the global timeout layer to emit a consistent structured body
+    /// when a handler exceeds its deadline.
+    pub fn timeout(message: impl Into<String> + Clone) -> ApiResponse<()> {
+        ApiResponse {
+            status: 504,
+            message: message.clone().into(),
+            data: None,
+            error: Some(ErrorDetails {
+                code: "REQUEST_TIMEOUT".to_string(),
+                message: message.into(),
+                details: None,
+            }),
+            meta: Self::create_meta(),
+        }
+    }
+
     /// Create a paginated response
     pub fn paginated<T: Serialize>(
         data: Vec<T>,
@@ -423,6 +441,19 @@ mod tests {
     }
 
     #[test]
+    fn test_error_response_canonical_shape_timeout() {
+        let response = ResponseFormatter::timeout("Request timed out");
+
+        assert_eq!(response.status, 504);
+        assert!(response.error.is_some());
+        assert!(response.data.is_none());
+
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "REQUEST_TIMEOUT");
+        assert_eq!(error.message, "Request timed out");
+    }
+
+    #[test]
     fn test_error_response_always_has_error_details() {
         // All error responses must have ErrorDetails
         let responses: Vec<ApiResponse<()>> = vec![
@@ -432,6 +463,7 @@ mod tests {
             ResponseFormatter::not_found("Not found"),
             ResponseFormatter::conflict("Conflict"),
             ResponseFormatter::internal_error("Internal"),
+            ResponseFormatter::timeout("Timed out"),
         ];
 
         for response in responses {

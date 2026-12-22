@@ -1,5 +1,6 @@
 const {
   matchOrders,
+  matchOrdersAsync,
   MATCHING_ALGORITHMS,
   MAX_BATCH_SIZE,
 } = require("../batch/batchMatcher");
@@ -313,5 +314,76 @@ describe("matchOrders — mixed batch with errors", () => {
     );
     expect(result.matchedCount).toBe(0);
     expect(result.errors.length).toBe(1);
+  });
+});
+
+describe("matchOrders — duplicate ID rejection (#1563)", () => {
+  test("rejects a batch where the same orderId appears on both sides", () => {
+    expect(() =>
+      matchOrders(
+        [buy("dup", 10, 5, { orderId: "order-1" })],
+        [sell("dup", 10, 5, { orderId: "order-1" })]
+      )
+    ).toThrow(/both sides/);
+  });
+
+  test("rejects duplicate orderIds within buyOrders", () => {
+    expect(() =>
+      matchOrders(
+        [buy("a", 10, 5, { orderId: "order-1" }), buy("b", 10, 5, { orderId: "order-1" })],
+        [sell("c", 10, 5)]
+      )
+    ).toThrow(/Duplicate orderId.*buyOrders/);
+  });
+
+  test("rejects duplicate orderIds within sellOrders", () => {
+    expect(() =>
+      matchOrders(
+        [buy("a", 10, 5)],
+        [sell("b", 10, 5, { orderId: "order-1" }), sell("c", 10, 5, { orderId: "order-1" })]
+      )
+    ).toThrow(/Duplicate orderId.*sellOrders/);
+  });
+
+  test("accepts a valid batch with no duplicate IDs", () => {
+    expect(() =>
+      matchOrders(
+        [buy("a", 10, 5), buy("b", 10, 5)],
+        [sell("c", 10, 5), sell("d", 10, 5)]
+      )
+    ).not.toThrow();
+  });
+});
+
+describe("matchOrders / matchOrdersAsync parity (#1562)", () => {
+  const fixtures = [
+    {
+      label: "simple full match",
+      buys: [buy("a", 10, 5)],
+      sells: [sell("b", 10, 5)],
+    },
+    {
+      label: "partial fill",
+      buys: [buy("a", 10, 7)],
+      sells: [sell("b", 10, 5), sell("c", 10, 5)],
+    },
+    {
+      label: "no match",
+      buys: [buy("a", 5, 3)],
+      sells: [sell("b", 10, 3)],
+    },
+    {
+      label: "multi-buyer multi-seller",
+      buys: [buy("1", 15, 5), buy("2", 12, 3)],
+      sells: [sell("a", 10, 4), sell("b", 11, 3)],
+    },
+  ];
+
+  fixtures.forEach(({ label, buys, sells }) => {
+    test(`sync and async produce identical results: ${label}`, async () => {
+      const syncResult = matchOrders(buys, sells);
+      const asyncResult = await matchOrdersAsync(buys, sells);
+      expect(asyncResult).toEqual(syncResult);
+    });
   });
 });

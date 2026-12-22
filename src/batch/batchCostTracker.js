@@ -13,11 +13,13 @@ function validateNumber(value, name) {
   {throw new RangeError(`${name} must be a finite non-negative number.`);}
 }
 
-function calculateBatchCosts(operations, rates = {}) {
+function calculateBatchCosts(operations, rates = {}, options = {}) {
   if (!Array.isArray(operations) || operations.length === 0)
   {throw new TypeError('operations must be a non-empty array.');}
   if (operations.length > MAX_BATCH_SIZE)
   {throw new RangeError(`Batch size ${operations.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);}
+
+  const { signal } = options;
 
   const unitRates = Object.fromEntries(
     RESOURCE_TYPES.map((type) => {
@@ -27,8 +29,12 @@ function calculateBatchCosts(operations, rates = {}) {
     })
   );
 
-  const operationIds = new Set();
-  const costs = operations.map((operation, index) => {
+  const costs = [];
+  for (let index = 0; index < operations.length; index += 1) {
+    if (signal && signal.aborted) {
+      break;
+    }
+    const operation = operations[index];
     if (!operation || typeof operation !== 'object')
     {throw new TypeError(`Operation at index ${index} must be an object.`);}
     const id = operation.id ?? index;
@@ -46,13 +52,13 @@ function calculateBatchCosts(operations, rates = {}) {
       RESOURCE_TYPES.map((type) => [type, +(usage[type] * unitRates[type]).toFixed(8)])
     );
     const total = RESOURCE_TYPES.reduce((sum, type) => sum + breakdown[type], 0);
-    return {
-      id,
+    costs.push({
+      id: operation.id ?? index,
       usage,
       breakdown,
       total: +total.toFixed(8)
-    };
-  });
+    });
+  }
 
   const byResource = Object.fromEntries(
     RESOURCE_TYPES.map((type) => [
@@ -62,6 +68,7 @@ function calculateBatchCosts(operations, rates = {}) {
   );
   return {
     batchSize: operations.length,
+    completedCount: costs.length,
     rates: unitRates,
     byResource,
     total: +Object.values(byResource).reduce((sum, value) => sum + value, 0).toFixed(8),
