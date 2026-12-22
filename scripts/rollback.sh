@@ -11,6 +11,10 @@ URL=""
 ERROR_THRESHOLD=0.05
 DURATION=60
 
+# Timeout configuration — override via environment variables.
+ROLLBACK_CONNECT_TIMEOUT="${ROLLBACK_CONNECT_TIMEOUT:-5}"
+ROLLBACK_MAX_TIME="${ROLLBACK_MAX_TIME:-15}"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -67,7 +71,12 @@ monitor_and_rollback() {
 
     while [[ $elapsed -lt $DURATION ]]; do
         local metrics
-        metrics=$(curl -sf "$URL/metrics" 2>/dev/null || echo "")
+        if ! metrics=$(curl -sf \
+            --connect-timeout "$ROLLBACK_CONNECT_TIMEOUT" \
+            --max-time "$ROLLBACK_MAX_TIME" \
+            "$URL/metrics" 2>/dev/null); then
+            fail "Metrics fetch timed out or failed for $URL/metrics — rollback aborted to prevent acting on stale data"
+        fi
 
         if [[ -n "$metrics" ]]; then
             local requests errors error_rate
