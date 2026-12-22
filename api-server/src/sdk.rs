@@ -38,7 +38,7 @@ impl SdkGenerator {
             r#"/**
  * Atomic Patent API Client
  * Auto-generated from OpenAPI specification
- * 
+ *
  * @package {package_name}
  * @version {version}
  */
@@ -354,160 +354,160 @@ class AtomicPatentClient:
             r#"package {package_name}
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
+    "bytes"
+    "encoding/json"
+    "fmt"
+    "io"
+    "net/http"
 )
 
 // ApiResponse represents a standard API response
 type ApiResponse struct {{
-	Status  int         `json:"status"`
-	Message string      `json:"message"`
-	Data    interface{{}}`json:"data,omitempty"`
-	Error   *ErrorDetails `json:"error,omitempty"`
-	Meta    ResponseMeta  `json:"meta"`
+    Status  int         `json:"status"`
+    Message string      `json:"message"`
+    Data    interface{{}}`json:"data,omitempty"`
+    Error   *ErrorDetails `json:"error,omitempty"`
+    Meta    ResponseMeta  `json:"meta"`
 }}
 
 // ErrorDetails contains error information
 type ErrorDetails struct {{
-	Code    string              `json:"code"`
-	Message string              `json:"message"`
-	Details map[string][]string `json:"details,omitempty"`
+    Code    string              `json:"code"`
+    Message string              `json:"message"`
+    Details map[string][]string `json:"details,omitempty"`
 }}
 
 // ResponseMeta contains response metadata
 type ResponseMeta struct {{
-	RequestID string `json:"request_id"`
-	Timestamp int64  `json:"timestamp"`
-	Version   string `json:"version"`
+    RequestID string `json:"request_id"`
+    Timestamp int64  `json:"timestamp"`
+    Version   string `json:"version"`
 }}
 
 // CommitIpRequest represents a commit IP request
 type CommitIpRequest struct {{
-	Owner            string `json:"owner"`
-	CommitmentHash   string `json:"commitment_hash"`
+    Owner            string `json:"owner"`
+    CommitmentHash   string `json:"commitment_hash"`
 }}
 
 // IpRecord represents an IP record
 type IpRecord struct {{
-	IpID             int64  `json:"ip_id"`
-	Owner            string `json:"owner"`
-	CommitmentHash   string `json:"commitment_hash"`
-	Timestamp        int64  `json:"timestamp"`
-	Revoked          bool   `json:"revoked"`
+    IpID             int64  `json:"ip_id"`
+    Owner            string `json:"owner"`
+    CommitmentHash   string `json:"commitment_hash"`
+    Timestamp        int64  `json:"timestamp"`
+    Revoked          bool   `json:"revoked"`
 }}
 
 // InitiateSwapRequest represents a swap initiation request
 type InitiateSwapRequest struct {{
-	IpRegistryID string `json:"ip_registry_id"`
-	IpID         int64  `json:"ip_id"`
-	Seller       string `json:"seller"`
-	Price        int64  `json:"price"`
-	Buyer        string `json:"buyer"`
-	Token        string `json:"token"`
-	Referrer     string `json:"referrer,omitempty"`
+    IpRegistryID string `json:"ip_registry_id"`
+    IpID         int64  `json:"ip_id"`
+    Seller       string `json:"seller"`
+    Price        int64  `json:"price"`
+    Buyer        string `json:"buyer"`
+    Token        string `json:"token"`
+    Referrer     string `json:"referrer,omitempty"`
 }}
 
 // SwapRecord represents a swap record
 type SwapRecord struct {{
-	IpID         int64  `json:"ip_id"`
-	IpRegistryID string `json:"ip_registry_id"`
-	Seller       string `json:"seller"`
-	Buyer        string `json:"buyer"`
-	Price        int64  `json:"price"`
-	Token        string `json:"token"`
-	Status       string `json:"status"`
-	Expiry       int64  `json:"expiry"`
+    IpID         int64  `json:"ip_id"`
+    IpRegistryID string `json:"ip_registry_id"`
+    Seller       string `json:"seller"`
+    Buyer        string `json:"buyer"`
+    Price        int64  `json:"price"`
+    Token        string `json:"token"`
+    Status       string `json:"status"`
+    Expiry       int64  `json:"expiry"`
 }}
 
 // Client represents the Atomic Patent API client
 type Client struct {{
-	BaseURL string
-	Version string
-	client  *http.Client
+    BaseURL string
+    Version string
+    client  *http.Client
 }}
 
 // NewClient creates a new API client
 func NewClient(baseURL string, version string) *Client {{
-	return &Client{{
-		BaseURL: baseURL,
-		Version: version,
-		client:  &http.Client{{}},
-	}}
+    return &Client{{
+        BaseURL: baseURL,
+        Version: version,
+        client:  &http.Client{{}},
+    }}
 }}
 
 // CommitIp commits a new IP
 func (c *Client) CommitIp(req *CommitIpRequest) (*ApiResponse, error) {{
-	return c.post("/v1/ip/commit", req)
+    return c.post("/v1/ip/commit", req)
 }}
 
 // GetIp retrieves an IP record
 func (c *Client) GetIp(ipID int64) (*ApiResponse, error) {{
-	return c.get(fmt.Sprintf("/v1/ip/%d", ipID))
+    return c.get(fmt.Sprintf("/v1/ip/%d", ipID))
 }}
 
 // ListIpByOwner lists IPs by owner
 func (c *Client) ListIpByOwner(owner string, limit, offset int64) (*ApiResponse, error) {{
-	return c.get(fmt.Sprintf("/v1/ip/owner/%s?limit=%d&offset=%d", owner, limit, offset))
+    return c.get(fmt.Sprintf("/v1/ip/owner/%s?limit=%d&offset=%d", owner, limit, offset))
 }}
 
 // InitiateSwap initiates a swap
 func (c *Client) InitiateSwap(req *InitiateSwapRequest) (*ApiResponse, error) {{
-	return c.post("/v1/swap/initiate", req)
+    return c.post("/v1/swap/initiate", req)
 }}
 
 // GetSwap retrieves a swap record
 func (c *Client) GetSwap(swapID int64) (*ApiResponse, error) {{
-	return c.get(fmt.Sprintf("/v1/swap/%d", swapID))
+    return c.get(fmt.Sprintf("/v1/swap/%d", swapID))
 }}
 
 // AcceptSwap accepts a swap
 func (c *Client) AcceptSwap(swapID int64, buyer string) (*ApiResponse, error) {{
-	body := map[string]string{{"buyer": buyer}}
-	return c.post(fmt.Sprintf("/v1/swap/%d/accept", swapID), body)
+    body := map[string]string{{"buyer": buyer}}
+    return c.post(fmt.Sprintf("/v1/swap/%d/accept", swapID), body)
 }}
 
 // CancelSwap cancels a swap
 func (c *Client) CancelSwap(swapID int64, canceller string) (*ApiResponse, error) {{
-	body := map[string]string{{"canceller": canceller}}
-	return c.post(fmt.Sprintf("/v1/swap/%d/cancel", swapID), body)
+    body := map[string]string{{"canceller": canceller}}
+    return c.post(fmt.Sprintf("/v1/swap/%d/cancel", swapID), body)
 }}
 
 func (c *Client) get(path string) (*ApiResponse, error) {{
-	resp, err := c.client.Get(c.BaseURL + path)
-	if err != nil {{
-		return nil, err
-	}}
-	defer resp.Body.Close()
-	return c.parseResponse(resp.Body)
+    resp, err := c.client.Get(c.BaseURL + path)
+    if err != nil {{
+        return nil, err
+    }}
+    defer resp.Body.Close()
+    return c.parseResponse(resp.Body)
 }}
 
 func (c *Client) post(path string, body interface{{}}) (*ApiResponse, error) {{
-	data, err := json.Marshal(body)
-	if err != nil {{
-		return nil, err
-	}}
+    data, err := json.Marshal(body)
+    if err != nil {{
+        return nil, err
+    }}
 
-	resp, err := c.client.Post(
-		c.BaseURL+path,
-		"application/json",
-		bytes.NewBuffer(data),
-	)
-	if err != nil {{
-		return nil, err
-	}}
-	defer resp.Body.Close()
-	return c.parseResponse(resp.Body)
+    resp, err := c.client.Post(
+        c.BaseURL+path,
+        "application/json",
+        bytes.NewBuffer(data),
+    )
+    if err != nil {{
+        return nil, err
+    }}
+    defer resp.Body.Close()
+    return c.parseResponse(resp.Body)
 }}
 
 func (c *Client) parseResponse(body io.Reader) (*ApiResponse, error) {{
-	var resp ApiResponse
-	if err := json.NewDecoder(body).Decode(&resp); err != nil {{
-		return nil, err
-	}}
-	return &resp, nil
+    var resp ApiResponse
+    if err := json.NewDecoder(body).Decode(&resp); err != nil {{
+        return nil, err
+    }}
+    return &resp, nil
 }}
 "#,
             package_name = config.package_name.to_lowercase(),

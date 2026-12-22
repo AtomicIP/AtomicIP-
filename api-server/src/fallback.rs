@@ -34,7 +34,7 @@ pub struct FallbackManager {
 impl FallbackManager {
     pub fn new(config: FallbackConfig) -> Self {
         let endpoint_health = Arc::new(DashMap::new());
-        
+
         // Initialize all endpoints as healthy
         endpoint_health.insert(
             config.primary_endpoint.clone(),
@@ -44,7 +44,7 @@ impl FallbackManager {
                 consecutive_failures: 0,
             },
         );
-        
+
         for endpoint in &config.fallback_endpoints {
             endpoint_health.insert(
                 endpoint.clone(),
@@ -161,7 +161,7 @@ mod tests {
         };
 
         let manager = FallbackManager::new(config);
-        
+
         // Mark primary as failed
         manager.mark_failed("http://primary.example.com");
         manager.mark_failed("http://primary.example.com");
@@ -184,15 +184,15 @@ mod tests {
         };
 
         let manager = FallbackManager::new(config);
-        
+
         // Mark as failed
         manager.mark_failed("http://primary.example.com");
         manager.mark_failed("http://primary.example.com");
         manager.mark_failed("http://primary.example.com");
-        
+
         // Mark as healthy again
         manager.mark_healthy("http://primary.example.com");
-        
+
         assert_eq!(
             manager.get_active_endpoint(),
             "http://primary.example.com"
@@ -210,7 +210,7 @@ mod tests {
 
         let manager = FallbackManager::new(config);
         let status = manager.get_health_status();
-        
+
         assert_eq!(status.len(), 2);
         assert!(status.iter().all(|(_, healthy)| *healthy));
     }

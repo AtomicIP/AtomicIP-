@@ -115,7 +115,7 @@ pub async fn batch_handler(
 
     let mut responses = Vec::new();
     let retry_config = RetryConfig::default();
-    
+
     // Process requests sequentially so retries preserve request ordering.
     for request in batch_request.requests {
         let response = process_single_request_with_retry(request, &retry_config).await;
@@ -196,7 +196,7 @@ mod tests {
 
         let result = batch_handler(Json(batch_request)).await;
         assert!(result.is_ok());
-        
+
         let response = result.unwrap().0;
         assert_eq!(response.responses.len(), 2);
         assert_eq!(response.responses[0].id, "req1");
@@ -272,7 +272,7 @@ mod tests {
 
         let result = batch_handler(Json(batch_request)).await;
         assert!(result.is_ok());
-        
+
         let response = result.unwrap().0;
         assert_eq!(response.responses[0].status, 501);
         assert_ne!(response.responses[0].body.get("swap_id"), Some(&serde_json::json!(67890)));

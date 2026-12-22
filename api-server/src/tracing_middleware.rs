@@ -122,7 +122,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         let original_id = "550e8400-e29b-41d4-a716-446655440000";
         headers.insert(TRACE_ID_HEADER, original_id.parse().unwrap());
-        
+
         let trace_id = extract_or_generate_trace_id(&headers);
         assert_eq!(trace_id, original_id);
     }

@@ -1,4 +1,4 @@
-﻿# Contributing to Atomic Patent
+# Contributing to Atomic Patent
 
 Thank you for your interest in contributing to Atomic Patent! This document outlines our contribution guidelines and development workflow.
 
