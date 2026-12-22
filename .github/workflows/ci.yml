@@ -69,7 +69,6 @@ jobs:
           # use the same runtime.
           node-version-file: '.nvmrc'
           cache: 'npm'
-=======
 
       - uses: actions/cache@v5
         with:
@@ -248,3 +247,20 @@ jobs:
           fi
           echo "Linting ${#files[@]} shell script(s)..."
           shellcheck "${files[@]}"
+
+  deploy-tests:
+    # This job is required for merge via the repository branch protection rules.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install deploy test dependencies
+        run: python3 -m pip install --user PyYAML
+
+      - name: Run deploy test scripts
+        run: |
+          bash scripts/test_deploy_config_validation.sh
+          bash scripts/test_deploy_fresh_guard.sh
+          bash scripts/test_image_signing_workflow.sh
+          bash scripts/test_ip_registry_init.sh
+          bash scripts/test_k8s_networkpolicy.sh

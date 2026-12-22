@@ -48,6 +48,25 @@ npm run lint
 cargo clippy --workspace
 ```
 
+### Deploy Test Scripts
+
+The deploy guard tests require Python 3 with PyYAML. The Kubernetes policy test
+also performs a full render check when `kubectl` is installed.
+
+```bash
+python3 -m pip install --user PyYAML
+bash scripts/test_deploy_config_validation.sh
+bash scripts/test_deploy_fresh_guard.sh
+bash scripts/test_image_signing_workflow.sh
+bash scripts/test_ip_registry_init.sh
+bash scripts/test_k8s_networkpolicy.sh
+```
+
+Repository administrators must select `deploy-tests` as a required status check
+in the branch protection rules for `main` (Settings > Branches or Rules >
+Rulesets). Merely naming the CI job does not enforce merge protection; the
+repository setting is required.
+
 ## Toolchain and Node Version Pins
 
 To keep local builds, CI, and the release matrix on the same compiler and runtime, the repository pins both toolchains in files at the root:
@@ -157,6 +176,7 @@ The following checks are **required to pass** before merging to `main`:
 | JavaScript Lint | Automated | Code standards |
 | JavaScript Format | Automated | Consistent styling |
 | JavaScript Tests | Automated | Functional correctness |
+| deploy-tests | Automated | Deploy configuration, guard, signing, initialization, and NetworkPolicy tests |
 
 **At least 1 approval** is required from the team. For paths listed in CODEOWNERS, the approving reviewer must be a member of the designated owner team.
 

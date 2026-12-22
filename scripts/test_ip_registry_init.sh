@@ -53,7 +53,6 @@ run_verify() {
     STATUS=$?
     set -e
 }
-=======
 
 check() {
     local name="$1"; shift
@@ -90,7 +89,6 @@ test_verify_requires_arguments() {
     set -e
     [[ $STATUS -ne 0 ]] && grep -q "usage:" <<< "$OUTPUT"
 }
-=======
 
 test_verify_simulates_only() {
     make_stub initialized
@@ -105,7 +103,6 @@ test_ip_registry_initialized_before_swap() {
     swap_line=$(grep -n 'Initializing Atomic Swap with IP Registry address' "$DEPLOY_SCRIPT" | head -1 | cut -d: -f1 || true)
     [[ -n "$registry_line" && -n "$swap_line" && "$registry_line" -lt "$swap_line" ]]
 }
-=======
 
 test_ip_registry_init_passes_admin_argument() {
     grep -q -- '--admin "\$admin_address"' "$DEPLOY_SCRIPT"
