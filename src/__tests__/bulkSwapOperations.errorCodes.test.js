@@ -1,6 +1,9 @@
 'use strict';
 
-const { bulkProcessSwaps } = require('../batch/bulkSwapOperations');
+const {
+  bulkProcessSwaps,
+  validateSwapOperation
+} = require('../batch/bulkSwapOperations');
 
 describe('bulkProcessSwaps error codes', () => {
   test.each([
@@ -11,6 +14,18 @@ describe('bulkProcessSwaps error codes', () => {
     const result = bulkProcessSwaps([swap], jest.fn());
 
     expect(result.errors[0].errorCode).toBe(errorCode);
+  });
+
+  test.each(['swap', 'cancel'])('accepts action "%s"', (action) => {
+    expect(() =>
+      validateSwapOperation({ swapId: 'swap-1', action }, 0)
+    ).not.toThrow();
+  });
+
+  it('rejects an unknown action with a TypeError', () => {
+    expect(() =>
+      validateSwapOperation({ swapId: 'swap-1', action: 'swpa' }, 0)
+    ).toThrow(TypeError);
   });
 
   it('returns a stable executor error code', () => {
