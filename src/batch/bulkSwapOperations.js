@@ -5,16 +5,17 @@
  * orchestration step rather than forcing one API round-trip per swap.
  */
 
-function validateSwapOperation(operation, index) {
+function validateSwapOperation(operation) {
   if (!operation || typeof operation !== "object") {
-    throw new TypeError(`Swap operation at index ${index} must be an object.`);
+    return { valid: false, error: "Swap operation must be an object." };
   }
   if (!operation.swapId && operation.swapId !== 0) {
-    throw new TypeError(`Swap operation at index ${index} is missing swapId.`);
+    return { valid: false, error: "Swap operation is missing swapId." };
   }
   if (!operation.action) {
-    throw new TypeError(`Swap operation at index ${index} is missing action.`);
+    return { valid: false, error: "Swap operation is missing action." };
   }
+  return { valid: true };
 }
 
 /**
@@ -69,13 +70,13 @@ async function bulkProcessSwaps(swaps, executor, options = {}) {
     batchSize: swaps.length,
     successCount: results.length,
     failedCount: errors.length,
-    maxConcurrency,
+    completedCount,
     results,
     errors,
   };
 }
 
 module.exports = {
-  bulkProcessSwaps,
+  executeBulkSwap,
   validateSwapOperation,
 };
