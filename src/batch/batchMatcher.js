@@ -49,6 +49,27 @@ function validateBatch(buyOrders, sellOrders) {
     throw new RangeError(`buyOrders length ${buyOrders.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);
   if (sellOrders.length > MAX_BATCH_SIZE)
     throw new RangeError(`sellOrders length ${sellOrders.length} exceeds maximum of ${MAX_BATCH_SIZE}.`);
+
+  const buyIds = new Set();
+  for (const order of buyOrders) {
+    if (order?.orderId == null) continue;
+    if (buyIds.has(order.orderId))
+      throw new Error(`Duplicate orderId '${order.orderId}' in buyOrders.`);
+    buyIds.add(order.orderId);
+  }
+
+  const sellIds = new Set();
+  for (const order of sellOrders) {
+    if (order?.orderId == null) continue;
+    if (sellIds.has(order.orderId))
+      throw new Error(`Duplicate orderId '${order.orderId}' in sellOrders.`);
+    sellIds.add(order.orderId);
+  }
+
+  for (const id of buyIds) {
+    if (sellIds.has(id))
+      throw new Error(`Order '${id}' appears on both sides of the batch.`);
+  }
 }
 
 function cloneAndSanitizeOrder(order) {

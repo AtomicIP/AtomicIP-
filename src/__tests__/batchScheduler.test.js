@@ -123,3 +123,58 @@ describe('BatchScheduler', () => {
     await running;
   });
 });
+
+describe('BatchScheduler — AbortSignal (#1561)', () => {
+  test('returns empty results when signal is already aborted before runDue', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const scheduler = new BatchScheduler();
+    const executor = jest.fn(async () => 'done');
+    const at = new Date('2026-01-01T00:00:00Z');
+    scheduler.schedule({ batchId: 'batch-1', operations: [{ swapId: 'swap-1' }] }, at, executor);
+
+    const results = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'), { signal: controller.signal });
+
+    expect(executor).not.toHaveBeenCalled();
+    expect(results.length).toBe(0);
+    expect(results.completedCount).toBe(0);
+    expect(scheduler.getStatus('batch-1').status).toBe(SCHEDULED);
+  });
+
+  test('stops mid-run when signal aborts and reports completed count', async () => {
+    const controller = new AbortController();
+    const scheduler = new BatchScheduler();
+    const at = new Date('2026-01-01T00:00:00Z');
+    const executorA = jest.fn(async () => {
+      controller.abort();
+      return 'a';
+    });
+    const executorB = jest.fn(async () => 'b');
+    scheduler.schedule({ batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] }, at, executorA);
+    scheduler.schedule({ batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] }, at, executorB);
+
+    const results = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'), { signal: controller.signal });
+
+    expect(executorA).toHaveBeenCalledTimes(1);
+    expect(executorB).not.toHaveBeenCalled();
+    expect(results.length).toBe(1);
+    expect(results.completedCount).toBe(1);
+    expect(results[0].batchId).toBe('batch-a');
+    expect(results[0].status).toBe(COMPLETED);
+    expect(scheduler.getStatus('batch-b').status).toBe(SCHEDULED);
+  });
+
+  test('processes all batches when signal is never aborted', async () => {
+    const controller = new AbortController();
+    const scheduler = new BatchScheduler();
+    const at = new Date('2026-01-01T00:00:00Z');
+    scheduler.schedule({ batchId: 'batch-a', operations: [{ swapId: 'swap-a' }] }, at, jest.fn(async () => 'a'));
+    scheduler.schedule({ batchId: 'batch-b', operations: [{ swapId: 'swap-b' }] }, at, jest.fn(async () => 'b'));
+
+    const results = await scheduler.runDue(new Date('2026-01-01T00:00:01Z'), { signal: controller.signal });
+
+    expect(results.length).toBe(2);
+    expect(results.completedCount).toBe(2);
+  });
+});
