@@ -119,6 +119,7 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
   // of the ledger, so smaller later entries can still be settled (#1455).
   const maxAmount = options.maxAmount ?? Infinity;
   let remaining = maxAmount;
+  const paidAt = new Date(options.now ?? Date.now()).toISOString();
   const paid = [];
 
   for (const entry of ledger) {
@@ -127,7 +128,7 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
     if (entry.amount > remaining) continue;
 
     entry.status = "PAID";
-    entry.paidAt = new Date().toISOString();
+    entry.paidAt = paidAt;
     paid.push(entry);
     remaining -= entry.amount;
   }
@@ -142,16 +143,17 @@ function settleBeneficiaryPayouts(ledger, beneficiaryId, options = {}) {
  * (in this ledger, or earlier in the same call), it is skipped. A retried batch
  * therefore does not create duplicate entries that could be paid twice (#1456).
  *
+ * @param {object} [options]  options.now: injectable clock returning epoch ms.
  * @returns {object[]} only the entries created by this call
  */
-function recordBatchToLedger(ledger, distributions) {
+function recordBatchToLedger(ledger, distributions, options = {}) {
   if (!Array.isArray(ledger)) throw new TypeError("ledger must be an array.");
   if (!Array.isArray(distributions)) throw new TypeError("distributions must be an array.");
 
   const recordKey = (swapId, assetId) => `${swapId}\u0000${assetId}`;
   const recorded = new Set(ledger.map((e) => recordKey(e.swapId, e.assetId)));
 
-  const createdAt = new Date().toISOString();
+  const createdAt = new Date(options.now ?? Date.now()).toISOString();
   const entries = [];
 
   for (const dist of distributions) {

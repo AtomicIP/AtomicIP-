@@ -4,6 +4,7 @@
  * Scores buyers and sellers based on their swap history.
  */
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -146,19 +147,58 @@ class FileReputationStore {
   }
 
   _readAll() {
+    let raw;
     try {
-      const raw = fs.readFileSync(this.filePath, "utf8");
-      return JSON.parse(raw);
+      raw = fs.readFileSync(this.filePath, "utf8");
     } catch (err) {
       if (err.code === "ENOENT") return {};
       throw err;
     }
+    try {
+      return JSON.parse(raw);
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      return this._recoverCorruptFile(err);
+    }
   }
 
+  // A truncated or corrupt file must not make every scoring call fail. Move the
+  // bad file aside under a timestamped name (so nothing is lost) and start empty (#1559).
+  _recoverCorruptFile(cause) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const suffix = crypto.randomBytes(3).toString("hex");
+    const backupPath = `${this.filePath}.corrupt-${stamp}-${suffix}`;
+    fs.renameSync(this.filePath, backupPath);
+    console.warn(
+      `[swapReputationScorer] Corrupt reputation file at ${this.filePath} moved to ${backupPath}; starting from an empty store. Cause: ${cause.message}`
+    );
+    return {};
+  }
+
+  // Write to a temp file in the same directory, fsync it, then rename over the
+  // target. rename() is atomic on the same filesystem, so a crash mid-write
+  // leaves the previous file intact instead of a truncated one (#1560).
   _writeAll(records) {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(this.filePath, JSON.stringify(records, null, 2));
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(this.filePath)}.${crypto.randomBytes(6).toString("hex")}.tmp`
+    );
+    const data = JSON.stringify(records, null, 2);
+    let fd;
+    try {
+      fd = fs.openSync(tmpPath, "w");
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      if (fd !== undefined) fs.closeSync(fd);
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }
 
   get(participantId) {

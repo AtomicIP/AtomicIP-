@@ -43,6 +43,30 @@ This document details the Soroban ledger resource limits relevant to AtomicIP's 
 - Ed25519 signature: 64 bytes + overhead
 - Full batch of 50 IPs with signatures: ~15-20 KB
 
+## Commitment Snapshot Paging (#1502)
+
+`take_commitment_snapshot(start_ip_id, limit)` is permissionless and cannot read the
+whole registry in one call. It reads at most `MAX_SNAPSHOT_PAGE_SIZE` IP records per call.
+
+- **Maximum registry size per call:** 90 IP records. A full snapshot of `N` IPs takes
+  `ceil(N / 90)` calls. For example, 10,000 registrations take 112 calls.
+- **Footprint:** a page reads `limit` IP records and about 3 bookkeeping entries, and
+  writes 1 pending-state entry. Non-final pages therefore stay under 100 ledger entries.
+  The final page also writes the snapshot record and the counter, and stays under 50 writes.
+- **Mainnet limits applied:** the Soroban SDK's default test environment enforces the
+  mainnet per-invocation limits (`InvocationResourceLimits::mainnet()`): 600M instructions,
+  100 disk-read entries, 100 total footprint entries, 50 write entries, 200,000 disk-read bytes.
+  The test `snapshots_10k_registrations_across_pages_within_budget` runs every page
+  under these limits. It takes about two minutes in a debug build.
+- **Measured worst page** (90 records, 10k-registry test): about 17.1M CPU instructions
+  and 6.1 MB of modelled memory, against the mainnet limits above.
+- **Memory:** the pending state holds at most 64 hashes (a binary-counter frontier),
+  regardless of registry size.
+
+Note: the "1,000 ledger entries" figure in the sections above is the older project
+estimate. The SDK mainnet footprint limit used by the tests is 100 entries, so keep
+batch sizes and page sizes within the smaller number.
+
 ## Persistent Storage TTL Policy (#1147)
 
 Every persistent write extends its entry's TTL through `extend_ttl(key, threshold, extend_to)`.

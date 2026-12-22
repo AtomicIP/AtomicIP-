@@ -922,22 +922,51 @@ pub struct CategoryInfo {
 | `InvalidCategoryHash` | 32 | Category hash is all zeros |
 | `InvalidCategoryDepth` | 33 | Category path exceeds `MAX_CATEGORY_DEPTH` |
 | `CategoryNotFound` | 34 | Category hash not registered |
+| `CategoryQuotaExceeded` | 90 | Caller already has as many registered category paths as the quota allows (#1503) |
 
 ### `register_category_path`
 
 Register a category path and compute its hash. Stores the depth for subsequent validation.
 
 ```rust
-pub fn register_category_path(env: Env, path: Bytes) -> BytesN<32>
+pub fn register_category_path(env: Env, caller: Address, path: Bytes) -> BytesN<32>
 ```
 
 | Parameter | Type | Description |
 |---|---|---|
+| `caller` | `Address` | Account registering the path. Must authorize the call (#1503). |
 | `path` | `Bytes` | Human-readable path, e.g. `b"Software/Cryptography/ZK-Proofs"` |
 
 **Returns:** The SHA-256 hash of the path as `BytesN<32>`.
 
+Each distinct path the caller registers first counts once toward that caller's quota.
+The default quota is `DEFAULT_CATEGORY_QUOTA` (100). The admin can change it with
+`set_category_quota`. Re-registering a path that already exists does not use quota and
+keeps its original registrant. A registration fee is not charged.
+
 Panics with `InvalidCategoryDepth` if the path exceeds `MAX_CATEGORY_DEPTH` segments.
+Panics with `CategoryQuotaExceeded` if the caller is at quota and the path is new. The
+depth check runs first, so a rejected path never uses quota.
+
+### `set_category_quota`
+
+Admin only. Sets the maximum number of distinct category paths one caller may register.
+A quota of `0` blocks new paths for everyone. Lowering the quota does not remove paths
+that were already registered.
+
+```rust
+pub fn set_category_quota(env: Env, quota: u32)
+```
+
+### `get_category_quota` / `get_category_count`
+
+```rust
+pub fn get_category_quota(env: Env) -> u32
+pub fn get_category_count(env: Env, caller: Address) -> u32
+```
+
+`get_category_quota` returns the configured quota, or `DEFAULT_CATEGORY_QUOTA` if none is set.
+`get_category_count` returns how many distinct paths the caller has registered.
 
 ### `validate_category`
 
@@ -994,7 +1023,7 @@ Returns an empty vector if the owner has no categories.
 ```rust
 // Register a hierarchical category
 let path = Bytes::from_slice(&env, b"Software/Cryptography/ZK-Proofs");
-let cat_hash = client.register_category_path(&path);
+let cat_hash = client.register_category_path(&owner, &path);
 
 // Assign IP to category
 client.assign_ip_to_category(&ip_id, &cat_hash);
@@ -1556,6 +1585,46 @@ fn fund_insurance_pool(env: Env, funder: Address, token: Address, amount: i128)
 Funder-authorized. Transfers `amount` of `token` into the contract and credits
 it to that token's insurance pool. Panics with `PriceTooSmall` (3) if `amount`
 is not positive. Publishes `ins_fund` with an `InsurancePoolFundedEvent`.
+The amount is also credited to the funder's own contribution, readable with
+`get_funder_balance`.
+
+### `get_funder_balance`
+
+```rust
+fn get_funder_balance(env: Env, funder: Address, token: Address) -> i128
+```
+
+Read-only. The total `funder` has contributed to the token's pool and not yet
+withdrawn. Premiums are not counted, so a buyer or seller reads zero.
+
+### `withdraw_funder_balance`
+
+```rust
+fn withdraw_funder_balance(env: Env, funder: Address, token: Address, amount: i128)
+```
+
+Funder-authorized. Withdraws part or all of the funder's own contribution to
+their address. Two limits apply, and the first one that fails is reported:
+
+| Error | Code | Meaning |
+|---|---:|---|
+| `InvalidWithdrawalAmount` | 93 | `amount` is not positive |
+| `InsufficientFunderBalance` | 95 | `amount` exceeds the funder's recorded contribution |
+| `InsufficientUnreservedBalance` | 94 | `amount` exceeds the pool's unreserved balance (`balance - reserved`), so the withdrawal would draw on coverage that backs an outstanding policy |
+
+Publishes `ins_wd` with an `InsurancePoolWithdrawnEvent`.
+
+### `withdraw_insurance_pool`
+
+```rust
+fn withdraw_insurance_pool(env: Env, admin: Address, token: Address, amount: i128)
+```
+
+Admin-only. Sends up to the pool's unreserved balance to the admin. Reserved
+coverage can never leave the pool through this path, and an under-collateralized
+pool has no withdrawable balance. Panics with `Unauthorized` (23),
+`InvalidWithdrawalAmount` (93) or `InsufficientUnreservedBalance` (94). Publishes
+`ins_wd`.
 
 ### Premium calculation
 
@@ -1693,3 +1762,14 @@ Existing commitments keep the `IpPowDifficulty` they were created under. Only ne
 |---|---|---|
 | `NotInitialized` | 36 | No admin is configured |
 | `PowDifficultyOutOfBounds` | 91 | `new_difficulty` is outside `[1, 32]` |
+
+---
+
+## Atomic Swap: Supported-Token Errors
+
+`remove_supported_token` (admin only) reports each refusal with a dedicated error code.
+
+| Error | Code | Description |
+|---|---|---|
+| `TokenRemovalUnsupported` | 100 | Removal of a non-default supported token is not implemented yet. The token stays enabled. |
+| `CannotRemoveDefaultToken` | 101 | The default token cannot be removed. The token stays enabled. |

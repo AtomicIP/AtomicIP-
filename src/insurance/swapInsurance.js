@@ -170,7 +170,7 @@ function clearPolicyIndex() {
  * @throws {Error} if a policy has already been issued for `swapId`
  */
 function issuePolicy(req) {
-  const { swapId, policyType, swapValue, buyerId, swapMeta = {} } = req;
+  const { swapId, policyType, swapValue, buyerId, swapMeta = {}, now = Date.now() } = req;
   if (!swapId)  throw new TypeError("swapId is required.");
   if (!buyerId) throw new TypeError("buyerId is required.");
 
@@ -189,7 +189,7 @@ function issuePolicy(req) {
     riskFactor,
     coverageAmount,
     coveredEvents: [...POLICY_COVERAGE[policyType]],
-    issuedAt:      new Date().toISOString(),
+    issuedAt:      new Date(now).toISOString(),
     status:        "ACTIVE",
     coverageUsed:  0,
     paidTotal:     0,

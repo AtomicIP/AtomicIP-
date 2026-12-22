@@ -10,7 +10,7 @@ mod tests {
         Address, Bytes, BytesN, Env,
     };
 
-    use crate::{AtomicSwap, AtomicSwapClient, SwapStatus};
+    use crate::{AtomicSwap, AtomicSwapClient, EscrowLockOutcome, SwapStatus};
 
     const PRICE: i128 = 500;
 
@@ -147,15 +147,61 @@ mod tests {
     fn test_lock_blocks_release_until_resolved() {
         let f = funded_escrow();
 
-        assert!(f.client().lock_escrow(&f.swap_id, &f.buyer));
+        assert_eq!(
+            f.client().lock_escrow(&f.swap_id, &f.buyer),
+            EscrowLockOutcome::Locked
+        );
         assert!(f.client().is_escrow_locked_for(&f.swap_id));
-        // A second lock is a no-op.
-        assert!(!f.client().lock_escrow(&f.swap_id, &f.seller));
+        // A second lock is a no-op that reports why it declined.
+        assert_eq!(
+            f.client().lock_escrow(&f.swap_id, &f.seller),
+            EscrowLockOutcome::AlreadyLocked
+        );
 
         assert!(!f.client().release_to_seller(&f.swap_id));
         assert!(!f.client().release_partial_to_seller(&f.swap_id, &100));
         assert_eq!(f.balance(&f.seller), 0);
         assert_eq!(f.client().get_escrow_remaining(&f.swap_id), PRICE);
+    }
+
+    /// Counts `esc_lck` events among the environment's published events.
+    fn lock_event_count(env: &Env) -> usize {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScVal};
+        env.events()
+            .all()
+            .events()
+            .iter()
+            .filter(|event| match &event.body {
+                ContractEventBody::V0(v0) => matches!(
+                    v0.topics.first(),
+                    Some(ScVal::Symbol(sym)) if sym.0.as_slice() == b"esc_lck"
+                ),
+            })
+            .count()
+    }
+
+    /// #1522: only the transition to locked publishes `esc_lck`; repeated lock
+    /// calls report `AlreadyLocked` and publish nothing.
+    #[test]
+    fn test_repeated_lock_publishes_event_only_on_transition() {
+        let f = funded_escrow();
+
+        assert_eq!(
+            f.client().lock_escrow(&f.swap_id, &f.buyer),
+            EscrowLockOutcome::Locked
+        );
+        assert_eq!(lock_event_count(&f.env), 1);
+
+        assert_eq!(
+            f.client().lock_escrow(&f.swap_id, &f.seller),
+            EscrowLockOutcome::AlreadyLocked
+        );
+        assert_eq!(
+            f.client().lock_escrow(&f.swap_id, &f.buyer),
+            EscrowLockOutcome::AlreadyLocked
+        );
+        assert_eq!(lock_event_count(&f.env), 0);
     }
 
     #[test]

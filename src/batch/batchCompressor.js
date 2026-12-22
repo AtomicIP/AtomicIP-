@@ -21,6 +21,23 @@ const inflateAsync = promisify(zlib.inflate);
 const MAX_BATCH_SIZE = 100;
 const MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024; // 10 MiB
 
+/**
+ * Typed error thrown by decompressBatchSwaps for corrupt or invalid input (#1564).
+ *
+ * @property {string} code  Machine-readable error code:
+ *   - "ERR_DECOMPRESS"  - zlib inflate failed (truncated or corrupt bytes)
+ *   - "ERR_PARSE"       - inflate succeeded but the payload is not valid JSON
+ *   - "ERR_NOT_ARRAY"   - JSON parsed but the top-level value is not an array
+ */
+class BatchDecodeError extends Error {
+  constructor(message, code, cause) {
+    super(message);
+    this.name = 'BatchDecodeError';
+    this.code = code;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function validateSwaps(swaps) {
@@ -51,16 +68,25 @@ function mapInflateError(err) {
       `Decompressed payload exceeds ${MAX_DECOMPRESSED_BYTES} bytes.`
     );
   }
-  return err;
+  return new BatchDecodeError(
+    'Decompressed data is not valid zlib deflate output.',
+    'ERR_DECOMPRESS',
+    err
+  );
 }
 
 /**
  * Parse decompressed JSON and enforce the array shape and item cap (#1445).
  */
 function parseSwapsJson(buffer) {
-  const swaps = JSON.parse(buffer.toString('utf8'));
+  let swaps;
+  try {
+    swaps = JSON.parse(buffer.toString('utf8'));
+  } catch (err) {
+    throw new BatchDecodeError('Decompressed data is not valid JSON.', 'ERR_PARSE', err);
+  }
   if (!Array.isArray(swaps)) {
-    throw new Error('Decompressed data is not an array.');
+    throw new BatchDecodeError('Decompressed data is not an array.', 'ERR_NOT_ARRAY');
   }
   if (swaps.length > MAX_BATCH_SIZE) {
     throw new RangeError(
@@ -142,6 +168,7 @@ async function decompressBatchSwapsAsync(compressed) {
 }
 
 module.exports = {
+  BatchDecodeError,
   compressBatchSwaps,
   compressBatchSwapsAsync,
   decompressBatchSwaps,

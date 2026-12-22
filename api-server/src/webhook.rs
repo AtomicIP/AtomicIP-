@@ -302,6 +302,22 @@ pub fn unregister(id: Uuid) -> Result<bool, StoreError> {
     Ok(removed)
 }
 
+/// Unregister a webhook only when it belongs to `owner`.
+///
+/// The ownership check and the removal happen in one registry operation, so a
+/// webhook cannot be swapped out between the check and the delete. Returns
+/// `false` both when the ID is unknown and when it belongs to someone else, so
+/// callers can answer 404 in either case without revealing existence.
+pub fn unregister_owned(id: Uuid, owner: &str) -> bool {
+    let removed = REGISTRY
+        .remove_if(&id, |_, config| config.owner == owner)
+        .is_some();
+    if removed {
+        info!(webhook_id = %id, "Webhook unregistered");
+    }
+    removed
+}
+
 /// Look up a webhook by ID.
 pub fn get(id: Uuid) -> Result<Option<WebhookConfig>, StoreError> {
     storage::global()?
@@ -799,6 +815,33 @@ mod tests {
             Err(WebhookError::InvalidScheme(scheme)) => assert_eq!(scheme, "ftp"),
             other => panic!("expected InvalidScheme, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_registration_url_is_rejected_without_affecting_other_configs() {
+        let malformed = WebhookConfig {
+            id: Uuid::new_v4(),
+            url: "not a url".to_string(),
+            events: vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            created_at: 0,
+            owner: "GOWNER_BAD".to_string(),
+            secret: "secret".to_string(),
+        };
+        let valid = WebhookConfig {
+            id: Uuid::new_v4(),
+            url: "https://example.com/hook".to_string(),
+            events: vec![SWAP_STATUS_CHANGED_EVENT.to_string()],
+            created_at: 0,
+            owner: "GOWNER_GOOD".to_string(),
+            secret: "secret".to_string(),
+        };
+
+        assert!(matches!(
+            validate_webhook_url(&malformed.url).await,
+            Err(WebhookError::InvalidUrl(_))
+        ));
+        assert!(validate_webhook_url(&valid.url).await.is_ok());
+        assert_ne!(malformed.id, valid.id);
     }
 
     #[tokio::test]

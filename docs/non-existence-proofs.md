@@ -6,10 +6,20 @@ harder. The registry supports this through accumulated Merkle snapshots.
 
 ## Flow
 
-1. **Snapshot** — anyone calls `take_commitment_snapshot()`. The contract builds a
-   binary Merkle tree over every commitment hash registered so far (in IP ID
-   order) and stores a `MerkleSnapshotRecord { snapshot_id, merkle_root,
-   timestamp, commitment_count, max_ip_id }`.
+1. **Snapshot** — anyone calls `take_commitment_snapshot(start_ip_id, limit)`
+   repeatedly until it returns `finalized = true`. Start with `start_ip_id = 1`
+   and pass each returned `next_start_ip_id` into the next call. `limit` is at most
+   `MAX_SNAPSHOT_PAGE_SIZE` (90), which keeps each call inside Soroban's
+   per-transaction footprint limit (#1502). The contract builds a binary Merkle tree
+   over every commitment hash registered so far (in IP ID order) and stores a
+   `MerkleSnapshotRecord { snapshot_id, merkle_root, timestamp, commitment_count,
+   max_ip_id }` on the final page. The root is the same as a one-shot build over the
+   same hashes, so proofs are unaffected by the paging.
+
+   A snapshot covers the IPs registered when its first page ran. IPs registered
+   while it is in progress are picked up by the next snapshot. Only one snapshot can
+   be in progress at a time. A page with a wrong `start_ip_id` is rejected with
+   `SnapshotCursorMismatch`.
 2. **Generate** — `generate_non_existence_proof(data_hash, timestamp) -> Bytes`
    picks the earliest snapshot taken at or after `timestamp`, checks that
    `data_hash` was not committed by any IP covered by it, and returns an

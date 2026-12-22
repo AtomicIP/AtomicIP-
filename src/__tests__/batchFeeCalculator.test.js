@@ -116,3 +116,35 @@ describe("calculateBatchFees — fee maths", () => {
     expect(result.effectiveFeeBps).toBe(15);
   });
 });
+
+describe("calculateBatchFees — reconciliation (#1458)", () => {
+  // Deterministic batch of 100 swaps with awkward values so that the
+  // unrounded fee parts land on 9+ decimal places.
+  const batch = Array.from({ length: 100 }, (_, i) => ({
+    id: `swap-${i}`,
+    amount: 1 + (i % 7),
+    value: 0.37 + i * 1.91234567,
+  }));
+
+  test("protocolFee + lpFee equals netFee exactly for every swap", () => {
+    const result = calculateBatchFees(batch);
+    for (const f of result.swapFees) {
+      expect(+(f.protocolFee + f.lpFee).toFixed(8)).toBe(f.netFee);
+    }
+  });
+
+  test("treasury and LP totals reconcile to the net fee across 100 swaps", () => {
+    const result = calculateBatchFees(batch);
+    const split = result.totalProtocolFee + result.totalLpFee;
+    // Each swap reconciles exactly, so the batch-level drift is only float summation noise.
+    expect(Math.abs(split - result.totalNetFee)).toBeLessThan(1e-7);
+  });
+
+  test("each split part is a value already rounded to 8 decimals", () => {
+    const result = calculateBatchFees(batch);
+    for (const f of result.swapFees) {
+      expect(f.protocolFee).toBe(+f.protocolFee.toFixed(8));
+      expect(f.lpFee).toBe(+f.lpFee.toFixed(8));
+    }
+  });
+});
