@@ -101,16 +101,26 @@ class BatchScheduler {
    * finish, so it only ever sees operations the first call has not claimed.
    * Each due record is marked RUNNING synchronously, before any executor is
    * awaited, so no record can be selected twice.
+   *
+   * @param {Date} [now]
+   * @param {{ signal?: AbortSignal }} [options]
+   * @returns {Promise<object[]>}  Status snapshots for every batch that was attempted.
+   *   When a signal aborts mid-run the array contains only the batches processed before abort.
+   *   Its `completedCount` property reports how many batches ran to completion or failure.
    */
-  runDue(now = new Date(this.now())) {
-    const run = this.runQueue.then(() => this._runDueExclusive(now));
+  runDue(now = new Date(this.now()), options = {}) {
+    const run = this.runQueue.then(() => this._runDueExclusive(now, options));
     this.runQueue = run.catch(() => {});
     return run;
   }
 
-  async _runDueExclusive(now) {
+  async _runDueExclusive(now, { signal } = {}) {
     if (!(now instanceof Date) || Number.isNaN(now.getTime()))
     {throw new TypeError('now must be a valid Date.');}
+
+    if (signal && signal.aborted) {
+      return Object.assign([], { completedCount: 0 });
+    }
 
     const due = [...this.operations.values()]
       .filter((record) => record.status === SCHEDULED && new Date(record.executeAt) <= now)
@@ -123,6 +133,11 @@ class BatchScheduler {
 
     const results = [];
     for (const record of due) {
+      if (signal && signal.aborted) {
+        record.status = SCHEDULED;
+        delete record.startedAt;
+        continue;
+      }
       try {
         record.result = await withTimeout(
           record.executor(record.operations),
@@ -136,7 +151,7 @@ class BatchScheduler {
       record.completedAt = now.toISOString();
       results.push(this.getStatus(record.batchId));
     }
-    return results;
+    return Object.assign(results, { completedCount: results.length });
   }
 }
 
