@@ -3,6 +3,9 @@
  *
  * Allows a caller to submit a collection of related swap actions in a single
  * orchestration step rather than forcing one API round-trip per swap.
+ * Supported actions are 'swap' and 'cancel'.
+ * Duplicate swapIds are reported as failed entries and none of those entries
+ * are passed to the executor.
  */
 
 function validateSwapOperation(operation) {
@@ -42,6 +45,9 @@ async function bulkProcessSwaps(swaps, executor, options = {}) {
   const maxConcurrency = (options.maxConcurrency ?? swaps.length) || 1;
   const results = [];
   const errors = [];
+  const validationErrors = new Map();
+  const seenSwapIds = new Set();
+  const duplicateSwapIds = new Set();
 
   let nextIndex = 0;
 
