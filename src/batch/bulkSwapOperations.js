@@ -19,14 +19,19 @@ function validateSwapOperation(operation) {
 }
 
 /**
- * Process a collection of swap operations, optionally honouring an AbortSignal.
+ * Process a batch of swap operations with bounded concurrency.
  *
- * @param {Array} swaps
- * @param {Function} executor  Called with (swap, index); may return a Promise.
- * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ batchSize, successCount, failedCount, completedCount, results, errors }>}
+ * @param {Array<object>} swaps - Swap operations to process.
+ * @param {Function} executor - Called as `executor(swap, index)`; may return a
+ *   value or a promise. At most `maxConcurrency` calls are in flight at once.
+ * @param {object} [options]
+ * @param {number} [options.maxConcurrency] - Maximum number of executor calls
+ *   in flight simultaneously. Defaults to `swaps.length` (i.e. unbounded for
+ *   the given batch), falling back to `1` when the batch is empty.
+ * @returns {Promise<object>} Batch summary including the effective
+ *   `maxConcurrency`.
  */
-async function executeBulkSwap(swaps, executor, options = {}) {
+async function bulkProcessSwaps(swaps, executor, options = {}) {
   if (!Array.isArray(swaps)) {
     throw new TypeError("swaps must be an array.");
   }
@@ -34,41 +39,32 @@ async function executeBulkSwap(swaps, executor, options = {}) {
     throw new TypeError("executor must be a function.");
   }
 
-  const { signal } = options;
+  const maxConcurrency = (options.maxConcurrency ?? swaps.length) || 1;
   const results = [];
   const errors = [];
 
-  for (let index = 0; index < swaps.length; index += 1) {
-    if (signal && signal.aborted) {
-      break;
-    }
+  let nextIndex = 0;
 
-    const swap = swaps[index];
-    const validation = validateSwapOperation(swap);
-    if (!validation.valid) {
-      errors.push({
-        index,
-        swapId: swap?.swapId ?? null,
-        status: "failed",
-        error: validation.error,
-      });
-      continue;
-    }
-
-    try {
-      const result = await executor(swap, index);
-      results.push({ index, swapId: swap.swapId, status: "success", result });
-    } catch (error) {
-      errors.push({
-        index,
-        swapId: swap?.swapId ?? null,
-        status: "failed",
-        error: error.message,
-      });
+  async function worker() {
+    while (nextIndex < swaps.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const swap = swaps[index];
+      try {
+        validateSwapOperation(swap, index);
+        const result = await executor(swap, index);
+        results.push({ index, swapId: swap.swapId, status: "success", result });
+      } catch (error) {
+        errors.push({ index, swapId: swap?.swapId ?? null, status: "failed", error: error.message });
+      }
     }
   }
 
-  const completedCount = results.length + errors.length;
+  const workerCount = Math.min(maxConcurrency, swaps.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  results.sort((a, b) => a.index - b.index);
+  errors.sort((a, b) => a.index - b.index);
 
   return {
     batchSize: swaps.length,

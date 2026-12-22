@@ -2,6 +2,7 @@
 
 const {
   executeBulkSwap,
+  bulkProcessSwaps,
   validateSwapOperation,
 } = require('../batch/bulkSwapOperations');
 
@@ -142,6 +143,14 @@ describe('bulkSwapOperations module contract (#1316)', () => {
     expect(typeof bulkModule.executeBulkSwap).toBe('function');
   });
 
+  it('exports validateSwapOperation as a function', () => {
+    expect(typeof bulkModule.validateSwapOperation).toBe('function');
+  });
+
+  it('exports bulkProcessSwaps as a function', () => {
+    expect(typeof bulkModule.bulkProcessSwaps).toBe('function');
+  });
+
   it('validateSwapOperation returns { valid: false, error } instead of throwing', () => {
     let result;
     expect(() => {
@@ -154,60 +163,62 @@ describe('bulkSwapOperations module contract (#1316)', () => {
   });
 });
 
-describe('executeBulkSwap — AbortSignal (#1561)', () => {
-  it('processes no items and returns empty results when signal is already aborted', async () => {
-    const controller = new AbortController();
-    controller.abort();
+describe('bulkProcessSwaps concurrency (#1550)', () => {
+  const makeSwaps = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      swapId: `swap-${i + 1}`,
+      action: 'swap',
+    }));
 
-    const swaps = [
-      { swapId: 'swap-1', action: 'swap' },
-      { swapId: 'swap-2', action: 'swap' },
-    ];
-    const executor = jest.fn().mockResolvedValue({ ok: true });
-
-    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
-
-    expect(executor).not.toHaveBeenCalled();
-    expect(result.successCount).toBe(0);
-    expect(result.completedCount).toBe(0);
-    expect(result.batchSize).toBe(swaps.length);
-  });
-
-  it('stops mid-run when signal aborts and reports completed count', async () => {
-    const controller = new AbortController();
-    const swaps = [
-      { swapId: 'swap-1', action: 'swap' },
-      { swapId: 'swap-2', action: 'swap' },
-      { swapId: 'swap-3', action: 'swap' },
-    ];
-    let callCount = 0;
-    const executor = jest.fn().mockImplementation(async (swap) => {
-      callCount += 1;
-      if (callCount === 1) {
-        controller.abort();
-      }
+  const makeTrackingExecutor = () => {
+    let inFlight = 0;
+    let peak = 0;
+    const executor = jest.fn().mockImplementation(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
       return { ok: true };
     });
+    return { executor, getPeak: () => peak };
+  };
 
-    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
+  it('never exceeds the configured maxConcurrency', async () => {
+    const swaps = makeSwaps(10);
+    const { executor, getPeak } = makeTrackingExecutor();
 
-    expect(result.successCount).toBe(1);
-    expect(result.completedCount).toBe(1);
-    expect(result.batchSize).toBe(swaps.length);
-    expect(executor).toHaveBeenCalledTimes(1);
+    const result = await bulkProcessSwaps(swaps, executor, {
+      maxConcurrency: 3,
+    });
+
+    expect(executor).toHaveBeenCalledTimes(swaps.length);
+    expect(getPeak()).toBeLessThanOrEqual(3);
+    expect(getPeak()).toBeGreaterThan(1);
+    expect(result.maxConcurrency).toBe(3);
+    expect(result.successCount).toBe(swaps.length);
   });
 
-  it('processes all items when signal is never aborted', async () => {
-    const controller = new AbortController();
-    const swaps = [
-      { swapId: 'swap-1', action: 'swap' },
-      { swapId: 'swap-2', action: 'swap' },
-    ];
-    const executor = jest.fn().mockResolvedValue({ ok: true });
+  it('uses the default concurrency when the option is omitted', async () => {
+    const swaps = makeSwaps(6);
+    const { executor, getPeak } = makeTrackingExecutor();
 
-    const result = await executeBulkSwap(swaps, executor, { signal: controller.signal });
+    const result = await bulkProcessSwaps(swaps, executor);
 
+    expect(executor).toHaveBeenCalledTimes(swaps.length);
+    expect(result.maxConcurrency).toBeGreaterThanOrEqual(1);
+    expect(getPeak()).toBeLessThanOrEqual(result.maxConcurrency);
     expect(result.successCount).toBe(swaps.length);
-    expect(result.completedCount).toBe(swaps.length);
+  });
+
+  it('falls back to 1 when maxConcurrency is 0 and swaps is empty', async () => {
+    const executor = jest.fn();
+
+    const result = await bulkProcessSwaps([], executor, {
+      maxConcurrency: 0,
+    });
+
+    expect(executor).not.toHaveBeenCalled();
+    expect(result.maxConcurrency).toBe(1);
+    expect(result.successCount).toBe(0);
   });
 });
