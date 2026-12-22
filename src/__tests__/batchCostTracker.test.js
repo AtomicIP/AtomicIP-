@@ -25,6 +25,28 @@ describe('calculateBatchCosts', () => {
     expect(result.total).toBe(8);
   });
 
+  test('rejects duplicate operation IDs', () => {
+    expect(() =>
+      calculateBatchCosts([{ id: 'op-1' }, { id: 'op-1' }])
+    ).toThrow(RangeError);
+  });
+
+  test('keeps index-based IDs in batches with explicit and implicit IDs', () => {
+    const result = calculateBatchCosts([
+      { id: 'op-1' },
+      { compute: 2 },
+      { id: 'op-3' }
+    ]);
+
+    expect(result.costs.map((cost) => cost.id)).toEqual(['op-1', 1, 'op-3']);
+  });
+
+  test('rejects an explicit ID that collides with an index-based ID', () => {
+    expect(() =>
+      calculateBatchCosts([{ id: 1 }, { compute: 2 }])
+    ).toThrow(RangeError);
+  });
+
   test('rejects invalid resource usage and rates', () => {
     expect(() => calculateBatchCosts([{ network: -1 }])).toThrow(RangeError);
     expect(() => calculateBatchCosts([{ network: 1 }], { network: NaN })).toThrow(RangeError);

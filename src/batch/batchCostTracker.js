@@ -37,10 +37,14 @@ function calculateBatchCosts(operations, rates = {}, options = {}) {
     const operation = operations[index];
     if (!operation || typeof operation !== 'object')
     {throw new TypeError(`Operation at index ${index} must be an object.`);}
+    const id = operation.id ?? index;
+    if (operationIds.has(id))
+    {throw new RangeError('Duplicate operation id.');}
+    operationIds.add(id);
     const usage = Object.fromEntries(
       RESOURCE_TYPES.map((type) => {
         const value = operation[type] ?? 0;
-        validateNumber(value, `operation ${operation.id ?? index}.${type}`);
+        validateNumber(value, `operation ${id}.${type}`);
         return [type, value];
       })
     );
