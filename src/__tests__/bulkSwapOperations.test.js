@@ -2,6 +2,7 @@
 
 const {
   executeBulkSwap,
+  bulkProcessSwaps,
   validateSwapOperation,
 } = require('../batch/bulkSwapOperations');
 
@@ -142,6 +143,14 @@ describe('bulkSwapOperations module contract (#1316)', () => {
     expect(typeof bulkModule.executeBulkSwap).toBe('function');
   });
 
+  it('exports validateSwapOperation as a function', () => {
+    expect(typeof bulkModule.validateSwapOperation).toBe('function');
+  });
+
+  it('exports bulkProcessSwaps as a function', () => {
+    expect(typeof bulkModule.bulkProcessSwaps).toBe('function');
+  });
+
   it('validateSwapOperation returns { valid: false, error } instead of throwing', () => {
     let result;
     expect(() => {
@@ -151,5 +160,65 @@ describe('bulkSwapOperations module contract (#1316)', () => {
       valid: false,
       error: expect.stringMatching(/swapId/i),
     });
+  });
+});
+
+describe('bulkProcessSwaps concurrency (#1550)', () => {
+  const makeSwaps = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      swapId: `swap-${i + 1}`,
+      action: 'swap',
+    }));
+
+  const makeTrackingExecutor = () => {
+    let inFlight = 0;
+    let peak = 0;
+    const executor = jest.fn().mockImplementation(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return { ok: true };
+    });
+    return { executor, getPeak: () => peak };
+  };
+
+  it('never exceeds the configured maxConcurrency', async () => {
+    const swaps = makeSwaps(10);
+    const { executor, getPeak } = makeTrackingExecutor();
+
+    const result = await bulkProcessSwaps(swaps, executor, {
+      maxConcurrency: 3,
+    });
+
+    expect(executor).toHaveBeenCalledTimes(swaps.length);
+    expect(getPeak()).toBeLessThanOrEqual(3);
+    expect(getPeak()).toBeGreaterThan(1);
+    expect(result.maxConcurrency).toBe(3);
+    expect(result.successCount).toBe(swaps.length);
+  });
+
+  it('uses the default concurrency when the option is omitted', async () => {
+    const swaps = makeSwaps(6);
+    const { executor, getPeak } = makeTrackingExecutor();
+
+    const result = await bulkProcessSwaps(swaps, executor);
+
+    expect(executor).toHaveBeenCalledTimes(swaps.length);
+    expect(result.maxConcurrency).toBeGreaterThanOrEqual(1);
+    expect(getPeak()).toBeLessThanOrEqual(result.maxConcurrency);
+    expect(result.successCount).toBe(swaps.length);
+  });
+
+  it('falls back to 1 when maxConcurrency is 0 and swaps is empty', async () => {
+    const executor = jest.fn();
+
+    const result = await bulkProcessSwaps([], executor, {
+      maxConcurrency: 0,
+    });
+
+    expect(executor).not.toHaveBeenCalled();
+    expect(result.maxConcurrency).toBe(1);
+    expect(result.successCount).toBe(0);
   });
 });
