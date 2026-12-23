@@ -133,7 +133,10 @@ jobs:
         run: npm run format:check
 
       - name: Build
-        run: cargo build --workspace --verbose
+        # --locked fails if Cargo.lock is out of sync with Cargo.toml, ensuring
+        # CI builds the exact dependency graph that was committed. See the
+        # "Updating Cargo.lock" section of CONTRIBUTING.md if this step fails.
+        run: cargo build --workspace --locked --verbose
 
       - name: Verify api-server is a workspace member (#1227)
         # #1227: api-server was previously excluded from the workspace, which
@@ -148,7 +151,8 @@ jobs:
           echo "api-server is a workspace member — OK"
 
       - name: Test (Rust)
-        run: cargo test --workspace --verbose
+        # --locked ensures tests run against the committed dependency graph.
+        run: cargo test --workspace --locked --verbose
         env:
           REDIS_URL: redis://localhost:6379
       - name: License and source policy (cargo-deny) (#1567)
@@ -160,14 +164,14 @@ jobs:
       - name: Load tests (api-server)
         # Exercises api-server/src/load_testing.rs (#1218). Runs in mock mode
         # (LOAD_TEST_BASE_URL unset) so no live server is required.
-        run: cargo test -p api-server load_ -- --nocapture
+        run: cargo test -p api-server --locked load_ -- --nocapture
       - name: Test api-server integration tests (#1227)
         # Explicitly exercise the api-server integration test binaries so a
         # future re-exclusion of the crate fails CI loudly.
         run: |
-          cargo test -p api-server --tests --verbose --no-fail-fast
+          cargo test -p api-server --locked --tests --verbose --no-fail-fast
           # Confirm the integration test binaries were actually discovered.
-          if ! cargo test -p api-server --tests --no-run 2>&1 \
+          if ! cargo test -p api-server --locked --tests --no-run 2>&1 \
             | grep -q 'Executable tests/'; then
             echo "::error::No api-server integration test binaries were discovered (#1227)." >&2
             exit 1
