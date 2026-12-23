@@ -7,63 +7,77 @@ set -euo pipefail
 API_URL="${API_URL:-https://api.atomicip.io}"
 # shellcheck disable=SC2034  # NETWORK is kept for callers/parity with other scripts; not used in smoke tests
 NETWORK="${NETWORK:-testnet}"
+CONNECT_TIMEOUT="${SMOKE_CONNECT_TIMEOUT:-5}"
+MAX_TIME="${SMOKE_MAX_TIME:-15}"
+
+run_curl() {
+    local label="$1"
+    local endpoint="$2"
+    shift 2
+    local url="${API_URL}${endpoint}"
+    local rc=0
+
+    RESPONSE=$(curl -sf --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$@" "$url") || rc=$?
+    if [ "$rc" -eq 28 ]; then
+        echo "✗ $label timed out after ${MAX_TIME}s ($endpoint)"
+        return 1
+    elif [ "$rc" -ne 0 ]; then
+        echo "✗ $label failed (exit $rc on $endpoint)"
+        return 1
+    fi
+}
 
 echo "=== Running Smoke Tests ==="
 echo ""
 
 # Test 1: IP Registration
 echo "Test 1: IP Registration..."
-RESPONSE=$(curl -sf -X POST "$API_URL/api/v1/ips" \
+if run_curl "IP registration" "/api/v1/ips" \
+    -X POST \
     -H "Content-Type: application/json" \
     -d '{
         "owner": "test_owner",
         "commitment_hash": "0000000000000000000000000000000000000000000000000000000000000001"
-    }' || echo "FAILED")
-
-if [ "$RESPONSE" != "FAILED" ]; then
+    }' && [ -n "${RESPONSE:-}" ]; then
     echo "✓ IP registration works"
 else
-    echo "✗ IP registration failed"
     exit 1
 fi
 
 # Test 2: IP Retrieval
 echo ""
 echo "Test 2: IP Retrieval..."
-if curl -sf "$API_URL/api/v1/ips/1" > /dev/null; then
+if run_curl "IP retrieval" "/api/v1/ips/1"; then
     echo "✓ IP retrieval works"
 else
-    echo "✗ IP retrieval failed"
     exit 1
 fi
 
 # Test 3: Swap Initiation
 echo ""
 echo "Test 3: Swap Initiation..."
-RESPONSE=$(curl -sf -X POST "$API_URL/api/v1/swaps" \
+if run_curl "Swap initiation" "/api/v1/swaps" \
+    -X POST \
     -H "Content-Type: application/json" \
     -d '{
         "ip_id": 1,
         "price": 1000,
         "buyer": "test_buyer"
-    }' || echo "FAILED")
-
-if [ "$RESPONSE" != "FAILED" ]; then
+    }' && [ -n "${RESPONSE:-}" ]; then
     echo "✓ Swap initiation works"
 else
-    echo "✗ Swap initiation failed"
     exit 1
 fi
 
 # Test 4: Stats Endpoint
 echo ""
 echo "Test 4: Stats Endpoint..."
-if curl -sf "$API_URL/api/v1/stats" > /dev/null; then
+if run_curl "Stats endpoint" "/api/v1/stats"; then
     echo "✓ Stats endpoint works"
 else
-    echo "✗ Stats endpoint failed"
     exit 1
 fi
 
 echo ""
 echo "=== All Smoke Tests Passed ==="
+exit 0
