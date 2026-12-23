@@ -81,6 +81,25 @@ To keep local builds, CI, and the release matrix on the same compiler and runtim
 3. Run the full Rust checks locally: `cargo build --workspace`, `./scripts/test.sh`, `cargo fmt --check`, and `cargo clippy --workspace`.
 4. Open a PR — CI reads the version from `rust-toolchain.toml`, so no workflow edits are needed. Verify the Rust build/test jobs pass.
 
+### Updating Cargo.lock
+
+CI runs every `cargo` command with `--locked`, so it fails if `Cargo.lock` is not in sync with `Cargo.toml`. If you see an error like `Cargo.lock needs to be updated` in the Build or Test steps, regenerate the lockfile locally and commit it:
+
+```bash
+# Regenerate Cargo.lock to match the current Cargo.toml dependency graph
+cargo update
+
+# Verify the workspace builds and tests pass against the new lockfile
+cargo build --workspace --locked
+cargo test --workspace --locked
+
+# Commit the updated lockfile alongside your other changes
+git add Cargo.lock
+git commit -m "chore: update Cargo.lock"
+```
+
+Never delete or `.gitignore` `Cargo.lock`. It is the source of truth for the exact dependency versions used in CI and by other contributors.
+
 ### Updating the Node Version
 
 1. Edit `.nvmrc` to the new version (CI reads this file).
