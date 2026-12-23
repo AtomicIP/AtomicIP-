@@ -95,24 +95,38 @@ wait_for_health() {
     local timeout=$2
     local elapsed=0
     local interval=5
+    # Per-request timeout: each curl attempt gets at most 10 s to connect and
+    # receive a response.  This prevents a single hung TCP connection from
+    # consuming the entire cutover window.
+    local curl_timeout=10
 
-    log "Waiting for health check at $url (timeout: ${timeout}s)..."
-    while [[ $elapsed -lt $timeout ]]; do
-        if curl -sf "$url" > /dev/null 2>&1; then
+    log "Waiting for health check at $url (overall deadline: ${timeout}s, per-request: ${curl_timeout}s)..."
+    local deadline=$(( $(date +%s) + timeout ))
+
+    while [[ $(date +%s) -lt $deadline ]]; do
+        if curl -sf --max-time "$curl_timeout" "$url" > /dev/null 2>&1; then
             ok "Health check passed at $url"
             return 0
         fi
         sleep "$interval"
-        elapsed=$((elapsed + interval))
     done
+    # Overall deadline expired — trigger rollback if AUTO_ROLLBACK is set.
+    if [[ "${AUTO_ROLLBACK:-false}" == true ]]; then
+        warn "Health check deadline (${timeout}s) exceeded; initiating automatic rollback..."
+        perform_rollback
+        exit 1
+    fi
     # shellcheck disable=SC2317  # fail() exits; kept for clarity
     fail "Health check timed out after ${timeout}s at $url"
 }
 
 validate_health_response() {
     local url=$1
+    # Apply the same per-request cap used in the readiness loop so a hung
+    # connection at the cutover point cannot stall indefinitely.
+    local curl_timeout=10
     local response
-    response=$(curl -sf "$url" 2>/dev/null || echo "")
+    response=$(curl -sf --max-time "$curl_timeout" "$url" 2>/dev/null || echo "")
 
     if [[ -z "$response" ]]; then
         # shellcheck disable=SC2317  # fail() exits; kept for clarity
@@ -298,9 +312,23 @@ EOF
 
     # Step 3: Health check
     echo ""
-    log "Step 3/6: Running health checks..."
+    log "Step 3/6: Running health checks (overall cutover deadline: ${HEALTH_TIMEOUT}s)..."
     local slot_health_url="${HEALTH_URL}"
+    local cutover_deadline=$(( $(date +%s) + HEALTH_TIMEOUT ))
+
     wait_for_health "$slot_health_url" "$HEALTH_TIMEOUT"
+
+    # Validate the response before switching traffic.  If the cutover deadline
+    # has already elapsed at this point, skip to rollback immediately.
+    if [[ $(date +%s) -ge $cutover_deadline ]]; then
+        warn "Cutover deadline (${HEALTH_TIMEOUT}s) expired before traffic switch"
+        if [[ "$AUTO_ROLLBACK" == true ]]; then
+            warn "Auto-rollback triggered due to expired cutover deadline"
+            perform_rollback
+            exit 1
+        fi
+        fail "Cutover deadline expired (use --rollback for auto-rollback)"
+    fi
     validate_health_response "$slot_health_url"
 
     # Step 4: Switch traffic
