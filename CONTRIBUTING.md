@@ -192,10 +192,13 @@ The following checks are **required to pass** before merging to `main`:
 
 ## Commit Messages
 
-Write clear, descriptive commit messages:
+Commit messages are linted in CI on every pull request commit using
+[commitlint](https://commitlint.js.org/) with the
+`@commitlint/config-conventional` rule set. Follow the
+[Conventional Commits](https://www.conventionalcommits.org/) format:
 
 ```
-feat: add new feature description
+<type>(<optional scope>): <description>
 
 More detailed explanation of the changes, why they were made,
 and any relevant context. Reference issues when applicable.
@@ -204,11 +207,29 @@ Fixes #123
 ```
 
 **Format:**
-- Start with conventional type: `feat`, `fix`, `docs`, `test`, `refactor`, `chore`
-- Keep subject line under 50 characters
-- Separate subject from body with blank line
-- Wrap body at 72 characters
-- Reference issues: `Fixes #XXX`, `Related to #XXX`
+- Start with a conventional type: `feat`, `fix`, `docs`, `style`, `refactor`,
+  `perf`, `test`, `build`, `ci`, `chore`, or `revert`
+- Optionally include a scope in parentheses, e.g. `fix(api):` or
+  `feat(contracts):`
+- Use a lowercase, imperative subject with no trailing period
+- Keep the header under 100 characters (aim for 50 or fewer)
+- Separate subject from body with a blank line
+- Wrap body lines at 72 characters
+- Reference issues in the footer: `Fixes #XXX`, `Closes #XXX`, or `Refs #XXX`
+
+Examples:
+
+```
+feat(contracts): add batch transfer validation
+fix(api): reject expired swap signatures
+docs: document commit message conventions
+```
+
+Run the linter locally against your branch:
+
+```bash
+npx commitlint --from upstream/main --to HEAD --verbose
+```
 
 ## Running Tests Locally
 
