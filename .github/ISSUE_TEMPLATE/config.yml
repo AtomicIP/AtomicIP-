@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/AtomicIP/AtomicIP-/security/advisories/new
+    about: Privately disclose a vulnerability according to SECURITY.md.
+  - name: Security Policy
+    url: https://github.com/AtomicIP/AtomicIP-/blob/main/SECURITY.md
+    about: Read the responsible disclosure process and security guidance in SECURITY.md.

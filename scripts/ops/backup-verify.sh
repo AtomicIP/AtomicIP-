@@ -22,6 +22,8 @@
 #   EXPECTED_TABLES        space-separated tables that must exist (default below)
 #   PUSHGATEWAY_URL        optional Prometheus Pushgateway
 #   ALERTMANAGER_URL       optional Alertmanager (direct alert on failure)
+#   PUSH_CONNECT_TIMEOUT_SECONDS  connect timeout for each push (default 5)
+#   PUSH_MAX_TIME_SECONDS         total timeout for each push (default 10)
 #   KEEP_WORKDIR=1         keep the restored data directory for debugging
 set -euo pipefail
 
@@ -32,6 +34,8 @@ BASE_BACKUP_MAX_AGE="${BASE_BACKUP_MAX_AGE:-93600}"
 WAL_MAX_AGE="${WAL_MAX_AGE:-300}"
 AUDIT_MAX_AGE="${AUDIT_MAX_AGE:-1800}"
 EXPECTED_TABLES="${EXPECTED_TABLES:-sessions webhooks webhook_deliveries ip_index audit_events}"
+PUSH_CONNECT_TIMEOUT_SECONDS="${PUSH_CONNECT_TIMEOUT_SECONDS:-5}"
+PUSH_MAX_TIME_SECONDS="${PUSH_MAX_TIME_SECONDS:-10}"
 BUCKET="${BACKUP_BUCKET%/}"
 
 WORKDIR=$(mktemp -d -t atomicip-backup-verify-XXXXXX)
@@ -194,9 +198,12 @@ if [ "$SUCCESS" = 1 ]; then
 fi
 
 if [ -n "${PUSHGATEWAY_URL:-}" ]; then
-  for k in "${!METRICS[@]}"; do printf '%s %s\n' "$k" "${METRICS[$k]}"; done \
-    | curl -fsS --data-binary @- "${PUSHGATEWAY_URL}/metrics/job/backup_verification" >/dev/null \
-    || log "pushgateway unreachable"
+  if ! { for k in "${!METRICS[@]}"; do printf '%s %s\n' "$k" "${METRICS[$k]}"; done; } \
+    | curl -fsS --connect-timeout "$PUSH_CONNECT_TIMEOUT_SECONDS" --max-time "$PUSH_MAX_TIME_SECONDS" \
+        --data-binary @- "${PUSHGATEWAY_URL}/metrics/job/backup_verification" >/dev/null; then
+    # A metrics push failure is a warning: the verification result still stands.
+    log "WARNING: pushgateway push failed (unreachable or exceeded ${PUSH_MAX_TIME_SECONDS}s); verification result unaffected"
+  fi
 fi
 
 # shellcheck disable=SC2086 # FAILURES may legitimately be empty; jq then sees no positional args
@@ -212,12 +219,17 @@ if [ "$SUCCESS" = 1 ]; then
 fi
 
 if [ -n "${ALERTMANAGER_URL:-}" ]; then
-  jq -cn --arg summary "Backup verification failed: ${FAILURES[0]}" \
+  if ! jq -cn --arg summary "Backup verification failed: ${FAILURES[0]}" \
     --arg desc "$(printf '%s; ' "${FAILURES[@]}")" \
     '[{labels:{alertname:"BackupVerificationFailed", severity:"critical", service:"backups", team:"platform"},
        annotations:{summary:$summary, description:$desc, runbook:"docs/backup-strategy.md#5-when-verification-fails"}}]' \
-    | curl -fsS -H 'Content-Type: application/json' --data-binary @- \
-        "${ALERTMANAGER_URL%/}/api/v2/alerts" >/dev/null || log "alertmanager unreachable"
+    | curl -fsS --connect-timeout "$PUSH_CONNECT_TIMEOUT_SECONDS" --max-time "$PUSH_MAX_TIME_SECONDS" \
+        -H 'Content-Type: application/json' --data-binary @- \
+        "${ALERTMANAGER_URL%/}/api/v2/alerts" >/dev/null; then
+    # An alert push failure is a warning; the non-zero exit below is for the
+    # failed verification, not for the unreachable Alertmanager.
+    log "WARNING: alertmanager push failed (unreachable or exceeded ${PUSH_MAX_TIME_SECONDS}s); verification failure still recorded"
+  fi
 fi
 log "verification failed with ${#FAILURES[@]} problem(s)"
 exit 1

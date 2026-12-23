@@ -21,14 +21,14 @@ Related: [Soroban Resource Limits](soroban-resource-limits.md) ·
 
 ### General techniques
 1. **Measure first.** Use the benchmarks in `contracts/*/src/benchmarks.rs` and
-	 `scripts/loadTest.js` before and after every change.
+   `scripts/loadTest.js` before and after every change.
 2. **Batch.** Prefer `batch_commit_ip`, `batch_initiate_swap`, and `POST /batch`
-	 over many single calls. Each Soroban transaction has fixed overhead.
+   over many single calls. Each Soroban transaction has fixed overhead.
 3. **Push, don't poll.** Subscribe via `/ws`, `/graphql/ws` or `/events` instead of
-	 polling `GET /v1/swap/{id}`.
+   polling `GET /v1/swap/{id}`.
 4. **Paginate with cursors.** Use `/v1/ip/owner/{owner}/cursor` for large owners.
 5. **Compress.** Response compression is enabled in the API server; clients should send
-	 `Accept-Encoding: gzip, br`. Batch payloads compress ~10× at 50+ swaps.
+   `Accept-Encoding: gzip, br`. Batch payloads compress ~10× at 50+ swaps.
 
 ## 2. Gas & Resource Optimization
 
@@ -77,7 +77,7 @@ Optionally run `soroban contract optimize --wasm <file>` for further size reduct
 ```bash
 # Simulate a call and read the resource footprint without submitting
 stellar contract invoke --id <CONTRACT_ID> --source <KEY> --network testnet \
-	--sim-only -- commit_ip --owner <ADDR> --commitment_hash <HASH>
+  --sim-only -- commit_ip --owner <ADDR> --commitment_hash <HASH>
 
 # Budget smoke test used in CI
 ./scripts/smoke-test-budget.sh
@@ -88,7 +88,7 @@ memory use for a code path.
 
 ### Client-side fee tips
 - Always simulate before submitting and use the simulated resource fee plus a small
-	margin, rather than a large fixed fee.
+  margin, rather than a large fixed fee.
 - Bundle related operations in one batch call where the contract supports it.
 
 ## 3. Caching Strategies
@@ -105,43 +105,43 @@ set, with an in-process `DashMap` fallback.
 
 ### Recommendations
 1. **Always configure `REDIS_URL` in multi-replica deployments.** Without Redis each
-	 replica caches independently, so invalidations on one replica are not seen by
-	 others and clients may read stale data for up to one TTL.
+   replica caches independently, so invalidations on one replica are not seen by
+   others and clients may read stale data for up to one TTL.
 2. **Watch degradation.** `cache_backend_degraded_transitions_total` increments on
-	 every Redis ↔ in-process switch. A background health check re-attempts Redis every
-	 10 s. Alert if the counter increases.
+   every Redis ↔ in-process switch. A background health check re-attempts Redis every
+   10 s. Alert if the counter increases.
 3. **Invalidate on write.** Write handlers invalidate the affected keys
-	 (`invalidate`, `invalidate_prefix`, `invalidate_pattern`); new handlers must do the same.
+   (`invalidate`, `invalidate_prefix`, `invalidate_pattern`); new handlers must do the same.
 4. **Tune TTLs to your workload.** Read-heavy marketplaces can raise IP TTLs; latency-
-	 sensitive swap UIs should rely on WebSocket events rather than lower TTLs.
+   sensitive swap UIs should rely on WebSocket events rather than lower TTLs.
 5. **Size Redis** for the working set: `maxmemory` with `allkeys-lru` eviction.
 6. **Client caching** — cache immutable data (commitment hashes, completed swaps)
-	 indefinitely on the client; respect `Cache-Control` for everything else.
+   indefinitely on the client; respect `Cache-Control` for everything else.
 
 ## 4. Scaling Guidelines
 
 ### API server
 - **Stateless horizontal scaling.** Run multiple `api-server` replicas behind a load
-	balancer. Shared state (cache, rate limits) must go through Redis so limits and
-	invalidations are global.
+  balancer. Shared state (cache, rate limits) must go through Redis so limits and
+  invalidations are global.
 - **Connection pooling** (`connection_pool.rs`) defaults: min 5, max 20 connections,
-	30 s connection timeout, 300 s idle timeout, 1 800 s max lifetime. Raise `max_size`
-	when `db_pool_waiting_requests` is persistently > 0; lower it if the backend is
-	connection-limited.
+  30 s connection timeout, 300 s idle timeout, 1 800 s max lifetime. Raise `max_size`
+  when `db_pool_waiting_requests` is persistently > 0; lower it if the backend is
+  connection-limited.
 - **Circuit breaker** (`circuit_breaker.rs`) defaults: opens after 5 failures, stays
-	open 30 s, closes after 2 successes, 3 half-open probes. Tighten for fast failover,
-	loosen if the RPC has transient blips.
+  open 30 s, closes after 2 successes, 3 half-open probes. Tighten for fast failover,
+  loosen if the RPC has transient blips.
 - **Rate limiting** — Free / Premium / Enterprise tiers, token bucket, enforced
-	atomically across global, IP and user scopes. Use the Redis store for multi-replica.
+  atomically across global, IP and user scopes. Use the Redis store for multi-replica.
 - **Request queue & dedup** (`request_queue.rs`, `deduplication.rs`) smooth bursts and
-	drop duplicate submits — keep them enabled under load.
+  drop duplicate submits — keep them enabled under load.
 
 ### Soroban RPC
 - Use a dedicated or self-hosted RPC (`SOROBAN_RPC_URL`) in production; public
-	endpoints are rate-limited.
+  endpoints are rate-limited.
 - Keep the RPC geographically close to the API servers.
 - Configure multiple RPC endpoints behind the load balancer / fallback module for
-	resilience.
+  resilience.
 
 ### Capacity planning
 
@@ -172,29 +172,29 @@ Example Prometheus scrape config:
 
 ```yaml
 scrape_configs:
-	- job_name: atomicip-api
-		scrape_interval: 15s
-		static_configs:
-			- targets: ['api-server:8080']
+  - job_name: atomicip-api
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['api-server:8080']
 ```
 
 ### Suggested alerts
 
 ```yaml
 groups:
-	- name: atomicip
-		rules:
-			- alert: HighP95Latency
-				expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 1
-				for: 10m
-			- alert: HighErrorRate
-				expr: sum(rate(http_errors_total[5m])) / sum(rate(http_requests_total[5m])) > 0.05
-				for: 5m
-			- alert: PoolContention
-				expr: db_pool_waiting_requests > 0
-				for: 5m
-			- alert: CacheDegraded
-				expr: increase(cache_backend_degraded_transitions_total[10m]) > 0
+  - name: atomicip
+    rules:
+      - alert: HighP95Latency
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 1
+        for: 10m
+      - alert: HighErrorRate
+        expr: sum(rate(http_errors_total[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+      - alert: PoolContention
+        expr: db_pool_waiting_requests > 0
+        for: 5m
+      - alert: CacheDegraded
+        expr: increase(cache_backend_degraded_transitions_total[10m]) > 0
 ```
 
 ### Tracing

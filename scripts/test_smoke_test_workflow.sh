@@ -257,6 +257,62 @@ test_workflow_is_reusable() {
     fi
 }
 
+# Test 16: Non-responding server times out and prints endpoint
+test_smoke_test_non_responding_server() {
+    log_test "Smoke-test should time out and print endpoint on a non-responding server"
+
+    local py_bin
+    py_bin=$(command -v python3 || command -v python || true)
+    if [[ -z "$py_bin" ]]; then
+        log_fail "python3/python is required to run non-responding server test"
+        return
+    fi
+
+    local port_file
+    port_file=$(mktemp)
+    "$py_bin" -c '
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+with open(sys.argv[1], "w") as f:
+    f.write(str(s.getsockname()[1]))
+conn, _ = s.accept()
+time.sleep(5)
+conn.close()
+s.close()
+' "$port_file" &
+    local srv_pid=$!
+
+    local port=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if [[ -s "$port_file" ]]; then
+            port=$(cat "$port_file")
+            break
+        fi
+        sleep 0.1
+    done
+    rm -f "$port_file"
+
+    if [[ -z "$port" ]]; then
+        kill "$srv_pid" 2>/dev/null || true
+        log_fail "Failed to start non-responding mock server"
+        return
+    fi
+
+    local output=""
+    local rc=0
+    output=$(SMOKE_CONNECT_TIMEOUT=1 SMOKE_MAX_TIME=1 API_URL="http://127.0.0.1:${port}" bash scripts/smoke-test.sh 2>&1) || rc=$?
+    kill "$srv_pid" 2>/dev/null || true
+    wait "$srv_pid" 2>/dev/null || true
+
+    if [[ $rc -ne 0 ]] && echo "$output" | grep -q "timed out" && echo "$output" | grep -q "/api/v1/ips"; then
+        log_pass "Smoke-test timed out cleanly and reported endpoint (/api/v1/ips)"
+    else
+        log_fail "Smoke-test did not report expected timeout (rc=$rc, output=$output)"
+    fi
+}
+
 # Main execution
 main() {
     echo ""
@@ -279,6 +335,7 @@ main() {
     test_smoke_test_dry_run
     test_smoke_test_independence
     test_workflow_is_reusable
+    test_smoke_test_non_responding_server
 
     echo ""
     # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string

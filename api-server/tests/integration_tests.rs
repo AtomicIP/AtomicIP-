@@ -20,7 +20,7 @@ mod tests {
                 }
             }
         "#;
-        
+
         assert!(query.contains("swapStatusChanged"));
         assert!(query.contains("oldStatus"));
         assert!(query.contains("newStatus"));
@@ -37,7 +37,7 @@ mod tests {
                 }
             }
         "#;
-        
+
         assert!(query.contains("ipCommitted"));
         assert!(query.contains("owner"));
     }
@@ -56,7 +56,7 @@ mod tests {
                 }
             }
         "#;
-        
+
         assert!(query.contains("swapInitiated"));
         assert!(query.contains("seller"));
         assert!(query.contains("buyer"));
@@ -205,7 +205,7 @@ mod tests {
         // Test batch size constraints
         let min_size = 1;
         let max_size = 100;
-        
+
         assert!(min_size >= 1);
         assert!(max_size <= 100);
         assert!(max_size > min_size);
@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn test_batch_request_methods() {
         let methods = vec!["GET", "POST", "PUT", "PATCH", "DELETE"];
-        
+
         for method in methods {
             assert!(!method.is_empty());
         }

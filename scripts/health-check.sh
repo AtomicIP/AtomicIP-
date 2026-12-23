@@ -13,6 +13,10 @@ if [[ "${2:-}" == "--detailed" ]]; then
     DETAILED=true
 fi
 
+# Timeout configuration — override via environment variables.
+HEALTH_CHECK_CONNECT_TIMEOUT="${HEALTH_CHECK_CONNECT_TIMEOUT:-5}"
+HEALTH_CHECK_MAX_TIME="${HEALTH_CHECK_MAX_TIME:-15}"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -30,7 +34,10 @@ echo ""
 
 # Basic health check
 HEALTH_URL="$URL/health"
-RESPONSE=$(curl -sf "$HEALTH_URL" 2>/dev/null || echo "")
+RESPONSE=$(curl -sf \
+    --connect-timeout "$HEALTH_CHECK_CONNECT_TIMEOUT" \
+    --max-time "$HEALTH_CHECK_MAX_TIME" \
+    "$HEALTH_URL" 2>/dev/null || echo "")
 
 if [[ -z "$RESPONSE" ]]; then
     fail "Cannot reach health endpoint at $HEALTH_URL"
@@ -64,14 +71,20 @@ fi
 
 # Metrics endpoint check
 echo ""
-if curl -sf "$URL/metrics" > /dev/null 2>&1; then
+if curl -sf \
+    --connect-timeout "$HEALTH_CHECK_CONNECT_TIMEOUT" \
+    --max-time "$HEALTH_CHECK_MAX_TIME" \
+    "$URL/metrics" > /dev/null 2>&1; then
     ok "Metrics endpoint accessible"
 else
     warn "Metrics endpoint not available"
 fi
 
 # API endpoint check
-API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/v1/ip/1" 2>/dev/null || true)
+API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+    --connect-timeout "$HEALTH_CHECK_CONNECT_TIMEOUT" \
+    --max-time "$HEALTH_CHECK_MAX_TIME" \
+    "$URL/v1/ip/1" 2>/dev/null || true)
 API_STATUS="${API_STATUS:-000}"
 if [[ "$API_STATUS" != "000" ]]; then
     ok "API endpoint responds (HTTP $API_STATUS)"
