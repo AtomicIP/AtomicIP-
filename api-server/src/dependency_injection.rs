@@ -213,7 +213,7 @@ impl ServiceContainer {
     }
 
     /// Register a Soroban RPC client implementation in the DI container.
-    /// 
+    ///
     /// **Issue #865**: Ensures the Soroban RPC client is injected through the DI mechanism
     /// for testability and mocking. Handlers should resolve the client via `resolve_rpc_client()`
     /// rather than constructing it ad hoc.
@@ -234,7 +234,7 @@ impl ServiceContainer {
     }
 
     /// Resolve the registered Soroban RPC client from the container.
-    /// 
+    ///
     /// **Issue #865**: Returns `None` if the RPC client was not registered. Handlers and
     /// business logic should use this to obtain an RPC client for Soroban contract invocations.
     /// Enables unit testing by swapping a live RPC with a mock.
@@ -254,7 +254,7 @@ impl ServiceContainer {
     }
 
     /// Register a Soroban query client in the DI container.
-    /// 
+    ///
     /// The query client wraps the RPC client and provides high-level query interfaces
     /// for common read operations. See `resolve_query_client()` for retrieval.
     pub fn register_query_client(
@@ -268,7 +268,7 @@ impl ServiceContainer {
     }
 
     /// Resolve the registered Soroban query client from the container.
-    /// 
+    ///
     /// Returns the registered query client (a wrapper around the RPC client).
     /// Handlers should resolve this from the container rather than constructing it inline.
     pub fn resolve_query_client(&self) -> Result<Arc<crate::graphql::SorobanQueryClient>, DiError> {
@@ -284,7 +284,7 @@ impl ServiceContainer {
     }
 
     /// Build a pre-configured test DI container populated with `MockSorobanRpcClient` and `SorobanQueryClient`.
-    /// 
+    ///
     /// **Issue #865**: Simplifies test setup by providing a default mock RPC client that doesn't
     /// require a live Soroban network. Use this for unit tests that exercise handlers without
     /// network I/O.
@@ -307,7 +307,7 @@ impl ServiceContainer {
     }
 
     /// Build a pre-configured test DI container with a specific custom or mock RPC client.
-    /// 
+    ///
     /// **Issue #865**: Enables test authors to provide a custom mock RPC that returns
     /// specific test data. Use this when `create_test_container()` doesn't provide enough
     /// control over mock behavior.

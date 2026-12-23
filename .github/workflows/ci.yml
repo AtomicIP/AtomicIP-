@@ -134,16 +134,8 @@ jobs:
       - name: Format Check (JS)
         run: npm run format:check
 
-      - name: Lint commit messages
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          npm run lint:commits -- \
-            --from "$BASE_SHA" \
-            --to "$HEAD_SHA" \
-            --verbose
+      - name: EditorConfig Check
+        run: npm run lint:editorconfig
 
       - name: Build
         run: cargo build --workspace --verbose

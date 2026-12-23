@@ -1,0 +1,72 @@
+name: Feature Request
+description: Suggest a new feature or improvement for AtomicIP
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve AtomicIP. Please describe the problem you want
+        to solve and how the feature would address it.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem or limitation does this feature address?
+      placeholder: I'm frustrated when...
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed solution
+      description: Describe the change you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe any alternative solutions or workarounds you have considered.
+  - type: input
+    id: contract-function
+    attributes:
+      label: Contract function / API endpoint
+      description: Which contract function, API endpoint, or SDK method would this affect?
+      placeholder: "e.g. atomic_swap::complete_swap or GET /api/v1/transfers"
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      description: Which network(s) would this feature target?
+      options:
+        - Mainnet
+        - Testnet
+        - Futurenet
+        - Local / development
+        - All networks
+        - Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: List the concrete outcomes that would make this feature complete.
+      placeholder: |
+        - [ ]
+        - [ ]
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Add any links, diagrams, or other context for the proposal.
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I have searched existing issues to make sure this has not already been requested.
+          required: true
+        - label: This request does not disclose a security vulnerability (see SECURITY.md for private disclosure).
+          required: true
