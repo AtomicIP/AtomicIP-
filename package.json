@@ -13,6 +13,7 @@
     "benchmark:compressor": "jest --testPathPatterns=\"benchmark-batchCompressor\"",
     "lint": "eslint src --max-warnings 0",
     "lint:fix": "eslint src --fix",
+    "lint:editorconfig": "editorconfig-checker",
     "format": "prettier --write src",
     "format:check": "prettier --check src"
   },
@@ -26,6 +27,7 @@
   "author": "Atomic Patent Contributors",
   "license": "MIT",
   "devDependencies": {
+    "editorconfig-checker": "^6.2.0",
     "eslint": "^8.54.0",
     "fast-check": "^3.22.0",
     "jest": "^29.7.0",

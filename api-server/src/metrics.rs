@@ -33,7 +33,7 @@ static PROMETHEUS_HANDLE: Lazy<Mutex<metrics_exporter_prometheus::PrometheusHand
     let handle = recorder.handle();
     metrics::set_global_recorder(recorder)
         .expect("Failed to set global metrics recorder");
-    
+
     // Describe metrics
     describe_counter!(
         "http_requests_total",
@@ -63,7 +63,7 @@ static PROMETHEUS_HANDLE: Lazy<Mutex<metrics_exporter_prometheus::PrometheusHand
         "cache_entries",
         "Current number of entries stored in the response cache"
     );
-    
+
     Mutex::new(handle)
 });
 

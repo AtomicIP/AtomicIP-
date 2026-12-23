@@ -288,7 +288,7 @@ mod tests {
     async fn test_queue_creation() {
         let config = QueueConfig::default();
         let queue = RequestQueue::new(config);
-        
+
         assert_eq!(queue.get_queue_size(), 0);
     }
 
@@ -300,7 +300,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
         };
         let queue = RequestQueue::new(config);
-        
+
         let guard = queue.acquire("req-1".to_string()).await;
         assert!(guard.is_ok());
         assert_eq!(queue.get_queue_size(), 1);
@@ -314,10 +314,10 @@ mod tests {
             request_timeout: Duration::from_secs(5),
         };
         let queue = Arc::new(RequestQueue::new(config));
-        
+
         let _guard1 = queue.acquire("req-1".to_string()).await.unwrap();
         let result = queue.acquire("req-2".to_string()).await;
-        
+
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -326,12 +326,12 @@ mod tests {
     async fn test_queue_guard_cleanup() {
         let config = QueueConfig::default();
         let queue = RequestQueue::new(config);
-        
+
         {
             let _guard = queue.acquire("req-1".to_string()).await.unwrap();
             assert_eq!(queue.get_queue_size(), 1);
         }
-        
+
         // Guard dropped, queue should be cleaned up
         assert_eq!(queue.get_queue_size(), 0);
     }
@@ -340,10 +340,10 @@ mod tests {
     async fn test_queue_stats() {
         let config = QueueConfig::default();
         let queue = RequestQueue::new(config);
-        
+
         let _guard = queue.acquire("req-1".to_string()).await.unwrap();
         let stats = queue.get_stats();
-        
+
         assert_eq!(stats.queue_size, 1);
         assert_eq!(stats.max_queue_size, 1000);
     }
@@ -356,7 +356,7 @@ mod tests {
             request_timeout: Duration::from_secs(5),
         };
         let queue = Arc::new(RequestQueue::new(config));
-        
+
         let mut handles = vec![];
         for i in 0..5 {
             let queue_clone = queue.clone();
@@ -368,7 +368,7 @@ mod tests {
             });
             handles.push(handle);
         }
-        
+
         for handle in handles {
             assert!(handle.await.unwrap());
         }
