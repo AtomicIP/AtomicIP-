@@ -1,0 +1,66 @@
+name: Security Report
+description: Report a non-sensitive security concern or hardening suggestion
+title: "[Security]: "
+labels: ["security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Do not disclose vulnerabilities in public issues
+
+        **Never include details of an undisclosed vulnerability in this issue.**
+        Report security vulnerabilities privately by following the responsible
+        disclosure process in
+        [SECURITY.md](https://github.com/AtomicIP/AtomicIP-/blob/main/SECURITY.md):
+
+        - Email **security@atomicip.io**
+        - Open a private [GitHub Security Advisory](https://github.com/AtomicIP/AtomicIP-/security/advisories/new)
+
+        Only use this template for non-sensitive security hardening, documentation,
+        or dependency-policy suggestions.
+  - type: checkboxes
+    id: responsible-disclosure
+    attributes:
+      label: Responsible disclosure
+      options:
+        - label: I confirm this report does not contain details of an undisclosed vulnerability, and I have read SECURITY.md.
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the non-sensitive security concern or hardening suggestion.
+    validations:
+      required: true
+  - type: input
+    id: affected-component
+    attributes:
+      label: Affected component
+      description: Which contract, API endpoint, workflow, or dependency is involved?
+      placeholder: "e.g. contracts/atomic_swap or .github/workflows/ci.yml"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      description: Which network(s) does this concern apply to?
+      options:
+        - Mainnet
+        - Testnet
+        - Futurenet
+        - Local / development
+        - All networks
+        - Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-mitigation
+    attributes:
+      label: Proposed mitigation
+      description: Describe the recommended hardening or fix, if known.
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Add any relevant references, links, or logs (without sensitive details).
