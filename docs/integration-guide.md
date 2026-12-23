@@ -840,7 +840,7 @@ Rollback reverts traffic to the previous slot using symlink atomically:
 # 4. Re-runs health check on rolled-back slot
 
 # Manual rollback if needed:
-./scripts/rollback.sh --url http://localhost:8080 --threshold 0.05 --duration 60
+./scripts/rollback.sh --env local --url http://localhost:8080 --threshold 0.05 --duration 60
 ```
 
 ### Rollback Monitor Script
@@ -848,10 +848,22 @@ Rollback reverts traffic to the previous slot using symlink atomically:
 ```bash
 # Monitor error rate and auto-rollback on threshold breach
 ./scripts/rollback.sh \
+    --env production --yes \
     --url https://api.atomicip.io \
     --threshold 0.05 \
     --duration 120
 ```
+
+`--env` is required (`production`, `mainnet`, `staging`, `testnet`, `standalone`,
+`local`, or `development`). Production and mainnet require either `--yes` or
+typing the exact environment at an interactive prompt before monitoring begins.
+This authorizes a rollback if the threshold is breached. Verify that the URL and
+the local deployment symlinks belong to the declared environment; the flag does
+not discover a cluster or change which symlinks are used.
+
+Add `--dry-run` to print the monitoring and conditional rollback plan without
+network requests, sleeps, or symlink changes. Production/mainnet confirmation is
+still required, matching the deploy script's guarded dry-run behavior.
 
 ### Zero-Downtime Guarantee
 

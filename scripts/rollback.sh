@@ -3,11 +3,17 @@
 # Automatic rollback trigger for blue-green deployment.
 # Monitors error rate and triggers rollback if threshold exceeded.
 #
-# Usage: ./rollback.sh --url URL [--threshold RATE] [--duration SECS]
+# Usage: ./rollback.sh --env ENV --url URL [--threshold RATE] [--duration SECS]
+#        [--yes] [--dry-run]
+# Production/mainnet require --yes or typing the environment at the prompt.
+# --dry-run prints the plan without contacting services or changing symlinks.
 
 set -euo pipefail
 
 URL=""
+ENVIRONMENT=""
+CONFIRMED=false
+DRY_RUN=false
 ERROR_THRESHOLD=0.05
 DURATION=60
 
@@ -29,13 +35,39 @@ fail(){ echo -e "${RED}✗ $*${NC}"; exit 1; }
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
-            --url)       URL="$2"; shift 2 ;;
-            --threshold) ERROR_THRESHOLD="$2"; shift 2 ;;
-            --duration)  DURATION="$2"; shift 2 ;;
+            --env|--url|--threshold|--duration)
+                [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "Missing value for $1"
+                case $1 in
+                    --env) ENVIRONMENT="$2" ;;
+                    --url) URL="$2" ;;
+                    --threshold) ERROR_THRESHOLD="$2" ;;
+                    --duration) DURATION="$2" ;;
+                esac
+                shift 2 ;;
+            --yes) CONFIRMED=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            --help) sed -n '2,10p' "$0"; exit 0 ;;
             *) fail "Unknown option: $1" ;;
         esac
     done
-    [[ -z "$URL" ]] && fail "Required: --url URL"
+    [[ -n "$URL" ]] || fail "Required: --url URL"
+    [[ -n "$ENVIRONMENT" ]] || fail "Required: --env ENV"
+    case "$ENVIRONMENT" in
+        production|mainnet|staging|testnet|standalone|local|development) ;;
+        *) fail "Unknown environment: $ENVIRONMENT" ;;
+    esac
+}
+
+confirm_environment() {
+    log "Target environment: $ENVIRONMENT; metrics URL: $URL"
+    if [[ "$ENVIRONMENT" == production || "$ENVIRONMENT" == mainnet ]]; then
+        if [[ "$CONFIRMED" != true ]]; then
+            [[ -t 0 ]] || fail "Refusing $ENVIRONMENT rollback without confirmation; pass --yes or use an interactive terminal"
+            local answer
+            read -r -p "Type '$ENVIRONMENT' to authorize rollback monitoring for $URL: " answer || fail "Confirmation cancelled"
+            [[ "$answer" == "$ENVIRONMENT" ]] || fail "Environment confirmation did not match"
+        fi
+    fi
 }
 
 check_active_slot() {
@@ -108,7 +140,13 @@ monitor_and_rollback() {
 
 main() {
     parse_args "$@"
+    confirm_environment
     log "=== Rollback Monitor ==="
+    if [[ "$DRY_RUN" == true ]]; then
+        log "[DRY-RUN] Would monitor $URL/metrics for ${DURATION}s (threshold: $ERROR_THRESHOLD) in $ENVIRONMENT"
+        log "[DRY-RUN] On threshold breach, would switch /tmp/atomicip-active to the target of /tmp/atomicip-previous"
+        return 0
+    fi
     # shellcheck disable=SC2317 # check_active_slot returns 1 when no symlink exists; we warn and continue monitoring
     check_active_slot || true
     monitor_and_rollback
