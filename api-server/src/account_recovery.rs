@@ -103,8 +103,8 @@ pub struct SecurityQuestionAnswerResponse {
     pub recovery_token: Option<String>,
 }
 
-/// In-memory store for recovery tokens and lockouts
-/// In production, this should use a database
+/// Durable store for recovery tokens and lockouts (#1545)
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RecoveryStore {
     tokens: HashMap<String, RecoveryToken>,
     lockouts: HashMap<String, i64>,  // email -> lockout_until_timestamp
@@ -112,14 +112,28 @@ struct RecoveryStore {
     failed_answer_attempts: HashMap<String, usize>, // email -> consecutive wrong security answers
 }
 
-static RECOVERY_STORE: Lazy<RwLock<RecoveryStore>> = Lazy::new(|| {
-    RwLock::new(RecoveryStore {
-        tokens: HashMap::new(),
-        lockouts: HashMap::new(),
-        security_answers: HashMap::new(),
-        failed_answer_attempts: HashMap::new(),
-    })
-});
+fn load_durable_recovery_store() -> RecoveryStore {
+    crate::storage::global()
+        .ok()
+        .and_then(|s| s.get("account_recovery", "state").ok().flatten())
+        .and_then(|raw| serde_json::from_str::<RecoveryStore>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_durable_recovery_store(store: &RecoveryStore) {
+    if let Ok(durable) = crate::storage::global() {
+        if let Ok(payload) = serde_json::to_string(store) {
+            let _ = durable.update::<(), crate::storage::StoreError>(
+                "account_recovery",
+                "state",
+                |_| Ok((Some(payload.clone()), ())),
+            );
+        }
+    }
+}
+
+static RECOVERY_STORE: Lazy<RwLock<RecoveryStore>> =
+    Lazy::new(|| RwLock::new(load_durable_recovery_store()));
 
 /// Why a security-question answer was not accepted.
 #[derive(Debug, PartialEq, Eq)]
@@ -384,6 +398,7 @@ pub async fn verify_security_question(
             used: false,
         },
     );
+    persist_durable_recovery_store(&store);
 
     Ok(axum::Json(SecurityQuestionAnswerResponse {
         message: "Security question answered correctly. Use the recovery token to reset your password.".to_string(),

@@ -66,6 +66,37 @@ pub fn record_sale(sale: Sale) -> Result<(), String> {
     if sale.price <= 0 {
         return Err("sale price must be positive".to_string());
     }
+    if let Ok(durable) = crate::storage::global() {
+        let sale_clone = sale.clone();
+        durable
+            .update::<(), crate::storage::StoreError>("valuation_sales", "all", |cur| {
+                let mut list: Vec<Sale> = cur
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                push_bounded(&mut list, sale_clone.clone(), MAX_SALES);
+                let next = serde_json::to_string(&list)
+                    .map_err(|e| crate::storage::StoreError(e.to_string()))?;
+                Ok((Some(next), ()))
+            })
+            .map_err(|e| e.to_string())?;
+        for tag in &sale.tags {
+            let tag_key = format!("tag:{tag}");
+            let sale_for_tag = sale.clone();
+            let _ = durable.update::<(), crate::storage::StoreError>(
+                "valuation_sales_index",
+                &tag_key,
+                |cur| {
+                    let mut list: Vec<Sale> = cur
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    push_bounded(&mut list, sale_for_tag.clone(), MAX_SALES);
+                    let next = serde_json::to_string(&list)
+                        .map_err(|e| crate::storage::StoreError(e.to_string()))?;
+                    Ok((Some(next), ()))
+                },
+            );
+        }
+    }
     let mut store = SALES.lock().unwrap_or_else(|e| e.into_inner());
     push_bounded(&mut store, sale, MAX_SALES);
     Ok(())
@@ -73,6 +104,24 @@ pub fn record_sale(sale: Sale) -> Result<(), String> {
 
 /// Sales of other IPs that share at least one tag with `tags`.
 pub fn comparable_sales(tags: &[String], exclude_ip: u64) -> Vec<Sale> {
+    if let Ok(durable) = crate::storage::global() {
+        let mut indexed: Vec<Sale> = Vec::new();
+        for tag in tags {
+            let tag_key = format!("tag:{tag}");
+            if let Ok(Some(raw)) = durable.get("valuation_sales_index", &tag_key) {
+                if let Ok(list) = serde_json::from_str::<Vec<Sale>>(&raw) {
+                    for s in list {
+                        if s.ip_id != exclude_ip && !indexed.contains(&s) {
+                            indexed.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        if !indexed.is_empty() {
+            return indexed;
+        }
+    }
     let sales = SALES.lock().unwrap_or_else(|e| e.into_inner());
     sales
         .iter()

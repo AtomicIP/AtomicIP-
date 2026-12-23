@@ -278,6 +278,21 @@ fn init_audit_log_store() -> (Arc<AuditLogStore>, bool) {
 pub(crate) static AUDIT_LOG_STORE: Lazy<Arc<AuditLogStore>> = Lazy::new(|| init_audit_log_store().0);
 
 /// Current Unix timestamp in seconds (substitute for the ledger timestamp).
+/// Injected clock abstraction for deterministic time reads (#1546).
+pub trait Clock: Send + Sync {
+    fn now(&self) -> u64;
+}
+
+/// Production clock backed by `SystemTime::UNIX_EPOCH`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        now_timestamp()
+    }
+}
+
 pub(crate) fn now_timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1519,7 +1534,7 @@ pub async fn batch_initiate_swap(Json(body): Json<BatchInitiateSwapRequest>) -> 
     // (contract NextId). Until the handlers are wired to a live Soroban RPC
     // client, the records are served back through the #316 cache so
     // GET /swap/{swap_id} can read them.
-    let expiry = now_timestamp() + SWAP_EXPIRY_SECONDS;
+    let expiry = SystemClock.now() + SWAP_EXPIRY_SECONDS;
     let mut swap_ids = Vec::with_capacity(body.ip_ids.len());
     for (&ip_id, &price) in body.ip_ids.iter().zip(body.prices.iter()) {
         let swap_id = NEXT_SWAP_ID.fetch_add(1, Ordering::Relaxed);

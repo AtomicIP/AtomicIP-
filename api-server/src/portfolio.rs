@@ -88,7 +88,15 @@ pub fn set_holdings(owner: &str, holdings: Vec<Holding>) -> Result<(), String> {
     if holdings.len() > MAX_HOLDINGS_PER_OWNER {
         return Err(format!("an owner may hold at most {MAX_HOLDINGS_PER_OWNER} IPs"));
     }
-    HOLDINGS.insert(owner.to_string(), holdings);
+    HOLDINGS.insert(owner.to_string(), holdings.clone());
+    if let Ok(store) = crate::storage::global() {
+        let payload = serde_json::to_string(&holdings).map_err(|e| e.to_string())?;
+        store
+            .update::<(), crate::storage::StoreError>("portfolio_holdings", owner, |_| {
+                Ok((Some(payload.clone()), ()))
+            })
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -174,10 +182,16 @@ fn share_bps(value: i128, total: i128) -> i128 {
     responses((status = 200, description = "Portfolio metrics, risk and rebalancing suggestions"))
 )]
 pub async fn get_portfolio(Path(owner): Path<String>) -> Json<Portfolio> {
-    let holdings = HOLDINGS
-        .get(&owner)
-        .map(|entry| entry.clone())
-        .unwrap_or_default();
+    let holdings = crate::storage::global()
+        .ok()
+        .and_then(|store| store.get("portfolio_holdings", &owner).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<Vec<Holding>>(&raw).ok())
+        .unwrap_or_else(|| {
+            HOLDINGS
+                .get(&owner)
+                .map(|entry| entry.clone())
+                .unwrap_or_default()
+        });
     Json(analyze(&owner, &holdings))
 }
 
