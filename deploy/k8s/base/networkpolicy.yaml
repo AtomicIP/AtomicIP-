@@ -40,3 +40,71 @@ spec:
       ports:
         - protocol: TCP
           port: metrics
+---
+# #1591: Egress for the api-server. Selecting a pod in an Egress policy flips
+# it to default-deny for all outbound traffic, so only the rules below are
+# reachable:
+#   - the DNS resolver (otherwise no hostname ever resolves),
+#   - Redis (cache, rate limits, GraphQL pub/sub via REDIS_URL),
+#   - the Soroban RPC endpoint over HTTPS (SOROBAN_RPC_URL; public by default).
+# Everything else - the cloud metadata service, other namespaces, cluster
+# services, and arbitrary internet hosts - is denied.
+#
+# Redis is assumed to run in the same namespace with the `app: redis` label
+# (no Redis manifest lives in this repository). If it is a managed service or
+# lives elsewhere, add an `ipBlock` or `namespaceSelector` entry to that rule
+# from the environment overlay. Same for a self-hosted RPC endpoint behind a
+# private address: the HTTPS rule deliberately excludes private ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: atomicip-api-allow-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: atomicip-api
+  policyTypes:
+    - Egress
+  egress:
+    # DNS resolver (UDP for queries, TCP for large responses/zone transfers).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Redis: cache, rate limiting, pub/sub and idempotency (REDIS_URL).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    # Soroban RPC over HTTPS only. Private, loopback and link-local ranges are
+    # excluded so this cannot reach other namespaces, cluster services, the
+    # Kubernetes API or the 169.254.169.254 metadata endpoint.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+      ports:
+        - protocol: TCP
+          port: 443
