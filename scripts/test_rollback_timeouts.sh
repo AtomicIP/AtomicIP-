@@ -73,7 +73,7 @@ test_exits_nonzero_against_non_responding_server() {
 
     set +e
     output=$(ROLLBACK_CONNECT_TIMEOUT=2 ROLLBACK_MAX_TIME=2 \
-        bash "$ROLLBACK_SCRIPT" --url "http://127.0.0.1:$port" --duration 60 2>&1)
+        bash "$ROLLBACK_SCRIPT" --env local --url "http://127.0.0.1:$port" --duration 60 2>&1)
     status=$?
     set -e
 

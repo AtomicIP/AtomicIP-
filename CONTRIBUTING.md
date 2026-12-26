@@ -57,6 +57,7 @@ also performs a full render check when `kubectl` is installed.
 python3 -m pip install --user PyYAML
 bash scripts/test_deploy_config_validation.sh
 bash scripts/test_deploy_fresh_guard.sh
+bash scripts/test_rollback_guard.sh
 bash scripts/test_image_signing_workflow.sh
 bash scripts/test_ip_registry_init.sh
 bash scripts/test_k8s_networkpolicy.sh
