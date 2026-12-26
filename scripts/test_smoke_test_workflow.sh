@@ -61,9 +61,10 @@ test_smoke_test_coverage() {
     log_test "Smoke-test should cover critical API endpoints"
 
     local required_endpoints=(
-        "/api/v1/ips"
-        "/api/v1/swaps"
-        "/api/v1/stats"
+        "/v1/ip/commit"
+        "/v1/ip/1"
+        "/v1/swap/initiate"
+        "/v1/analytics/commitments"
     )
 
     local coverage_count=0
@@ -306,11 +307,90 @@ s.close()
     kill "$srv_pid" 2>/dev/null || true
     wait "$srv_pid" 2>/dev/null || true
 
-    if [[ $rc -ne 0 ]] && echo "$output" | grep -q "timed out" && echo "$output" | grep -q "/api/v1/ips"; then
-        log_pass "Smoke-test timed out cleanly and reported endpoint (/api/v1/ips)"
+    if [[ $rc -ne 0 ]] && echo "$output" | grep -q "timed out" && echo "$output" | grep -q "/v1/ip/commit"; then
+        log_pass "Smoke-test timed out cleanly and reported endpoint (/v1/ip/commit)"
     else
         log_fail "Smoke-test did not report expected timeout (rc=$rc, output=$output)"
     fi
+}
+
+# Test 17: Smoke-test fails on HTTP 404 from any step
+test_smoke_test_fails_on_404() {
+    log_test "Smoke-test should fail on HTTP 404 from any step"
+
+    local py_bin
+    py_bin=$(command -v python3 || command -v python || true)
+    if [[ -z "$py_bin" ]]; then
+        log_fail "python3/python is required to run 404 test"
+        return
+    fi
+
+    local step
+    for step in 1 2 3 4; do
+        local port_file
+        port_file=$(mktemp)
+        "$py_bin" -c '
+import http.server, socketserver, sys
+
+fail_step = int(sys.argv[2])
+count = 0
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _handle(self):
+        global count
+        count += 1
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        if count == fail_step:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"{\"error\":\"not found\"}")
+        else:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{\"ok\":true}")
+    def do_GET(self): self._handle()
+    def do_POST(self): self._handle()
+    def log_message(self, *args): pass
+
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+    with open(sys.argv[1], "w") as f:
+        f.write(str(httpd.server_address[1]))
+    for _ in range(fail_step):
+        httpd.handle_request()
+' "$port_file" "$step" &
+        local srv_pid=$!
+
+        local port=""
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if [[ -s "$port_file" ]]; then
+                port=$(cat "$port_file")
+                break
+            fi
+            sleep 0.1
+        done
+        rm -f "$port_file"
+
+        if [[ -z "$port" ]]; then
+            kill "$srv_pid" 2>/dev/null || true
+            log_fail "Failed to start mock 404 server for step $step"
+            return
+        fi
+
+        local output=""
+        local rc=0
+        output=$(SMOKE_CONNECT_TIMEOUT=2 SMOKE_MAX_TIME=5 API_URL="http://127.0.0.1:${port}" bash scripts/smoke-test.sh 2>&1) || rc=$?
+        kill "$srv_pid" 2>/dev/null || true
+        wait "$srv_pid" 2>/dev/null || true
+
+        if [[ $rc -eq 0 ]] || ! echo "$output" | grep -q "404"; then
+            log_fail "Smoke-test did not fail with 404 on step $step (rc=$rc, output=$output)"
+            return
+        fi
+    done
+
+    log_pass "Smoke-test fails cleanly on HTTP 404 from every step (1-4)"
 }
 
 # Main execution
@@ -336,6 +416,7 @@ main() {
     test_smoke_test_independence
     test_workflow_is_reusable
     test_smoke_test_non_responding_server
+    test_smoke_test_fails_on_404
 
     echo ""
     # shellcheck disable=SC2059  # Color variables are intentionally interpolated into the format string

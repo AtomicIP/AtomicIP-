@@ -2295,4 +2295,86 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn test_smoke_test_script_paths_match_router() {
+        let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scripts")
+            .join("smoke-test.sh");
+        let content = std::fs::read_to_string(&script_path)
+            .expect("scripts/smoke-test.sh must be readable");
+
+        let lines: Vec<&str> = content.lines().collect();
+        let mut endpoints: Vec<(String, String)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("if run_curl ") {
+                continue;
+            }
+            // Extract quoted arguments: label is 1st, path is 2nd.
+            let quoted: Vec<&str> = trimmed
+                .split('"')
+                .enumerate()
+                .filter_map(|(idx, part)| if idx % 2 == 1 { Some(part) } else { None })
+                .collect();
+            assert!(
+                quoted.len() >= 2,
+                "expected label and endpoint path in line: {trimmed}"
+            );
+            let path = quoted[1].to_string();
+            let mut method = "GET".to_string();
+            // Check continuation lines for `-X <METHOD>`.
+            let mut j = i;
+            loop {
+                if let Some(pos) = lines[j].find("-X ") {
+                    if let Some(m) = lines[j][pos + 3..].split_whitespace().next() {
+                        method = m.to_string();
+                    }
+                }
+                if !lines[j].trim_end().ends_with('\\') || j + 1 >= lines.len() {
+                    break;
+                }
+                j += 1;
+            }
+            endpoints.push((method, path));
+        }
+
+        assert!(
+            endpoints.len() >= 4,
+            "expected at least 4 smoke-test endpoints, found {:?}",
+            endpoints
+        );
+
+        for (method, path) in &endpoints {
+            assert!(
+                !path.starts_with("/api/"),
+                "smoke-test.sh must not use unregistered /api/ prefix: {method} {path}"
+            );
+
+            let app = build_app();
+            let mut req_builder = Request::builder().method(method.as_str()).uri(path.as_str());
+            let body = if method == "POST" {
+                req_builder = req_builder.header("content-type", "application/json");
+                Body::from("{}")
+            } else {
+                Body::empty()
+            };
+            let resp = app
+                .oneshot(req_builder.body(body).unwrap())
+                .await
+                .unwrap();
+
+            assert_ne!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "smoke-test.sh endpoint {method} {path} returned 404 from API router"
+            );
+            assert_ne!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "smoke-test.sh endpoint {method} {path} returned 405 from API router"
+            );
+        }
+    }
 }
