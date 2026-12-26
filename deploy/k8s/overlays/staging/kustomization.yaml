@@ -26,6 +26,18 @@ patches:
       - op: replace
         path: /spec/maxReplicas
         value: 3
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: atomicip-api
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/topologySpreadConstraints/0/whenUnsatisfiable
+        value: ScheduleAnyway
+      - op: replace
+        path: /spec/template/spec/topologySpreadConstraints/1/whenUnsatisfiable
+        value: ScheduleAnyway
 
 # Updated by .github/workflows/gitops-promote.yml — do not edit by hand.
 images:

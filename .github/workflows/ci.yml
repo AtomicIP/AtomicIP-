@@ -282,3 +282,4 @@ jobs:
           bash scripts/test_image_signing_workflow.sh
           bash scripts/test_ip_registry_init.sh
           bash scripts/test_k8s_networkpolicy.sh
+          python3 scripts/test_k8s_topology_spread.py

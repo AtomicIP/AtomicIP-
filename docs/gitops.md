@@ -21,6 +21,11 @@ deploy/
         └── production/       # namespace atomicip-production, mainnet, 3–20 replicas
 ```
 
+The API Deployment spreads replicas across both availability zones and nodes.
+Production uses `DoNotSchedule` when a placement would violate the spread; the
+staging overlay uses `ScheduleAnyway` so a small or single-zone test cluster
+can still schedule its replicas.
+
 ## Bootstrap (once per cluster)
 
 ```bash
