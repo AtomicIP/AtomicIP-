@@ -27,7 +27,7 @@ use redis::Commands;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::handlers::now_timestamp;
+use crate::handlers::{Clock, SystemClock};
 use crate::handlers::indexed_record;
 use crate::schemas::ErrorResponse;
 
@@ -413,7 +413,7 @@ pub async fn create_license(
     Json(body): Json<CreateLicenseRequest>,
 ) -> Result<(StatusCode, Json<LicenseResponse>), (StatusCode, Json<ErrorResponse>)> {
     require_signer(&headers, &body.licensor)?;
-    let now = now_timestamp();
+    let now = SystemClock.now();
     match create(body, now) {
         Ok(license) => {
             let status = status_at(&license, now);
@@ -428,7 +428,7 @@ pub async fn get_license(
     crate::auth::AuthExtension(claims): crate::auth::AuthExtension,
     Path(id): Path<u64>,
 ) -> Result<Json<LicenseResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let now = now_timestamp();
+    let now = SystemClock.now();
     let license = get(id).ok_or_else(|| {
         let err = LicenseError::NotFound(id);
         (err.status(), Json(ErrorResponse { error: err.message() }))
@@ -453,7 +453,7 @@ pub async fn update_license_terms(
         Json(ErrorResponse { error: format!("license {id} not found") }),
     ))?;
     require_signer(&headers, &license.licensor)?;
-    let now = now_timestamp();
+    let now = SystemClock.now();
     respond(update_terms(id, body, &claims.sub, now), now)
 }
 
@@ -469,7 +469,7 @@ pub async fn record_license_royalty(
         Json(ErrorResponse { error: format!("license {id} not found") }),
     ))?;
     require_signer(&headers, &license.licensee)?;
-    let now = now_timestamp();
+    let now = SystemClock.now();
     respond(record_royalty(id, body.gross_revenue, body.settlement_ref, now), now)
 }
 

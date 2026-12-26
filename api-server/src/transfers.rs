@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::handlers::now_timestamp;
+use crate::handlers::{Clock, SystemClock};
 use crate::request_signing::VerifiedPublicKey;
 use crate::schemas::ErrorResponse;
 
@@ -281,7 +281,7 @@ fn respond(result: Result<Transfer, TransferError>) -> Result<Json<Transfer>, (S
 pub async fn create_transfer(
     Json(body): Json<CreateTransferRequest>,
 ) -> Result<(StatusCode, Json<Transfer>), (StatusCode, Json<ErrorResponse>)> {
-    match create(body, now_timestamp()) {
+    match create(body, SystemClock.now()) {
         Ok(transfer) => Ok((StatusCode::CREATED, Json(transfer))),
         Err(err) => Err((err.status(), Json(ErrorResponse { error: err.message() }))),
     }
@@ -309,7 +309,7 @@ pub async fn fund_transfer_escrow(
     Json(body): Json<FundEscrowRequest>,
 ) -> Result<Json<Transfer>, (StatusCode, Json<ErrorResponse>)> {
     let caller = signer(identity)?;
-    respond(fund_escrow(id, body.amount, now_timestamp(), &caller))
+    respond(fund_escrow(id, body.amount, SystemClock.now(), &caller))
 }
 
 /// `POST /v1/transfers/{id}/cancel` — cancel a transfer before escrow is funded.
